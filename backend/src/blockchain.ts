@@ -1,10 +1,10 @@
 import { matchesTransfer, pinnedUsdc } from './receipts';
 import { reserveSpend } from './spending';
-import { database } from './db';
+import { transactions } from './db';
 import { report } from './access';
 import dotenv from 'dotenv';
 import path from 'path';
-import { createPublicClient, http, parseEther, parseUnits, formatEther, formatUnits, isAddress, zeroAddress, decodeFunctionResult, createWalletClient, encodeFunctionData } from 'viem';
+import { keccak256, createPublicClient, http, parseEther, parseUnits, formatEther, formatUnits, isAddress, zeroAddress, decodeFunctionResult, createWalletClient, encodeFunctionData } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { sepolia } from 'viem/chains';
 import { SendIntent } from './intent';
@@ -17,7 +17,7 @@ const rpcUrl = process.env.SEPOLIA_RPC_URL || 'https://rpc2.sepolia.org';
 
 export const publicClient = createPublicClient({
   chain: sepolia,
-  transport: http(rpcUrl),
+  transport: http(rpcUrl,{batch:{wait:5},retryCount:0}),
 });
 
 export const CIRCLE_SEPOLIA_USDC_ADDRESS = pinnedUsdc;
@@ -254,6 +254,7 @@ export async function simulateAndPreviewTransaction(
   let simulationStatus: 'success' | 'failed' = 'success';
   let failureReason: string | undefined;
 
+  const price = publicClient.getGasPrice().catch(e=>{report('gas price',e);return null});
   try {
     // A successful gas estimate alone cannot establish the ERC-20 return value.
     if (asset === 'USDC') {
@@ -280,15 +281,7 @@ export async function simulateAndPreviewTransaction(
     failureReason = 'Execution reverted or simulation unavailable.';
   }
 
-  let gasPrice: bigint | null = null;
-  try {
-    gasPrice = await publicClient.getGasPrice();
-  } catch (e: any) {
-    simulationStatus = 'failed';
-    report('gas price',e);
-    failureReason ||= 'Failed to retrieve gas price from RPC';
-  }
-
+  const gasPrice=await price;
   if (gasPrice === null || gasPrice <= 0n) {
     simulationStatus = 'failed';
     failureReason = failureReason || 'Failed to retrieve gas price from RPC';
@@ -403,9 +396,9 @@ export async function executeAndVerifyTransaction(
   await reserveSpend(account.address,unsignedTx.asset || 'ETH',unsignedTx.tokenAmountUnits ?? unsignedTx.value);
   if (Date.now() >= limits.expiresAt) throw new ExecutionError('Expired approval token.',403);
   // Sign the exact re-simulated payload. Do not let the client re-estimate fees.
-  let hash: `0x${string}`;
+  let raw:Hex;
   try {
-    hash = await walletClient.sendTransaction({
+    const request = await walletClient.prepareTransactionRequest({
       account,
       to: unsignedTx.to,
       data: unsignedTx.data,
@@ -416,9 +409,13 @@ export async function executeAndVerifyTransaction(
       type: 'eip1559',
       chain: sepolia
     });
-  } catch {
-    throw new ExecutionError('Broadcast status unknown. Check the wallet before resubmitting.', 502);
+    if(Date.now()>=limits.expiresAt)throw new ExecutionError('Expired approval token.',403);
+    raw=await walletClient.signTransaction(request);
+  } catch(error) {
+    if(error instanceof ExecutionError)throw error;
+    throw new ExecutionError('Signing failed. Nothing was broadcast.',502);
   }
+  const hash=keccak256(raw);
 
   const record:Tracked = {
     hash,sender:account.address,asset:unsignedTx.asset!,recipient:resolvedAddress,
@@ -427,11 +424,17 @@ export async function executeAndVerifyTransaction(
     units:(unsignedTx.tokenAmountUnits ?? unsignedTx.value).toString(),preEth:preSenderEth.toString(),
     preUsdc:preSenderUsdc?.toString(),preRecipient:preRecipientUsdc?.toString()
   };
+  // Only the hash and verification fields are durable. Never store or log signed bytes.
+  await transactions.insert(record);
+  if(Date.now()>=limits.expiresAt){
+    await transactions.finish(hash,{status:'expired'});
+    throw new ExecutionError('Approval expired before broadcast.',403,hash);
+  }
   try {
-    await transactions().updateOne({hash},{$setOnInsert:record},{upsert:true,writeConcern:{w:'majority'}});
+    const returned=await publicClient.sendRawTransaction({serializedTransaction:raw});
+    if(returned.toLowerCase()!==hash)report('unexpected broadcast hash');
   } catch(error) {
-    report('recording broadcast',error);
-    unsaved.set(hash,record);
+    report('broadcast status uncertain',error);
   }
   return pendingResult(record);
 }
@@ -439,11 +442,9 @@ export async function executeAndVerifyTransaction(
 type Hex=`0x${string}`;
 export type Tracked = {
   hash:Hex; sender:Hex; recipient:Hex; asset:'ETH'|'USDC'; amount:string; createdAt:Date;
-  status:'pending'|'confirmed'|'reverted'; to:Hex; data:Hex; value:string; units:string;
+  status:'pending'|'confirmed'|'reverted'|'expired'; to:Hex; data:Hex; value:string; units:string;
   preEth:string; preUsdc?:string; preRecipient?:string; result?:ExecutionResult;
 };
-export const transactions=()=>database().collection<Tracked>('transactions');
-const unsaved=new Map<string,Tracked>();
 
 function pendingResult(row:Tracked):ExecutionResult {
   const {hash}=row;
@@ -489,13 +490,13 @@ function pendingResult(row:Tracked):ExecutionResult {
       preSenderUsdc: preSenderUsdc ?? undefined,
       preRecipientUsdc: preRecipientUsdc ?? undefined,
       expectedTransferUnits: (unsignedTx.tokenAmountUnits ?? unsignedTx.value).toString(),
-      details: 'Transaction broadcast; receipt and balance verification pending.'
+      details: 'Broadcast unconfirmed. Keep this hash and do not resubmit.'
     };
 
     return {
       hash,
       status: 'pending',
-      message: `Transaction broadcast. Check the receipt before sending again.`,
+      message: `Transaction broadcast status pending. Check the receipt before sending again.`,
       checklist: pendingChecklist,
       balanceVerification: pendingBalanceDetails
     };
@@ -504,23 +505,18 @@ function pendingResult(row:Tracked):ExecutionResult {
 
 export async function pollTransaction(hash:Hex) {
   const account=getSenderAccount();
-  let row=unsaved.get(hash);
-  if(row){
-    try {
-      await transactions().updateOne({hash},{$setOnInsert:row},{upsert:true});
-      unsaved.delete(hash);
-    } catch(error){report('retry broadcast persistence',error)}
-  } else row=(await transactions().findOne({hash,sender:account.address})) || undefined;
+  const row=await transactions.find(hash,account.address);
+  if(row?.status==='expired')return;
   if(!row || row.sender!==account.address)return;
   if(row.status==='reverted')throw new ExecutionError('Transaction reverted on-chain',500,hash);
   if(row.result)return row.result;
   try {
     const result=await verifyReceipt(row);
-    await transactions().updateOne({hash},{$set:{status:'confirmed',result}});
+    await transactions.finish(hash,{status:'confirmed',result});
     return result;
   } catch(error){
     if(error instanceof ExecutionError && error.message==='Transaction reverted on-chain'){
-      await transactions().updateOne({hash},{$set:{status:'reverted'}}).catch(e=>report('revert persistence',e));
+      await transactions.finish(hash,{status:'reverted'}).catch(e=>report('revert persistence',e));
       throw error;
     }
     report('verification pending',error);

@@ -1,22 +1,19 @@
-import { submitAndPoll, apiHeaders } from './test-setup';
+import { password, mockBroadcast, testHash, submitAndPoll, apiHeaders } from './test-setup';
 import { describe, it, before, after, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
 import { app, approvalTokens } from './index';
 import { getSenderAccount, publicClient, walletClient, CIRCLE_SEPOLIA_USDC_ADDRESS } from './blockchain';
 import { deps } from './extractor';
 import { parseEther, parseUnits } from 'viem';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { connectDB, closeDB, getContactsCollection } from './db';
+import { connectDB, closeDB, contacts } from './db';
 
 describe('VoxIntent Phase B: Remediation Verification', () => {
-  let mongod: MongoMemoryServer;
   let server: any;
   let baseUrl: string;
 
   before(async () => {
-    mongod = await MongoMemoryServer.create();
-    await connectDB(mongod.getUri());
-    const collection = getContactsCollection();
+    await connectDB();
+    const collection = contacts;
     await collection.insertOne({ name: 'Rahul', walletAddress: '0x1D9f6830b29773733411736db3883cBA9a5f93AC' });
     await collection.insertOne({ name: 'Alice', walletAddress: '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd' });
 
@@ -32,7 +29,6 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
   after(async () => {
     if (server) await new Promise((r) => server.close(r));
     await closeDB();
-    if (mongod) await mongod.stop();
   });
 
   afterEach(() => {
@@ -88,7 +84,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       const execResStale = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
         headers: apiHeaders,
-        body: JSON.stringify({
+        body: JSON.stringify({ password,
           intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 1 },
           confirmed: true,
           approvalToken: staleToken
@@ -99,7 +95,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       assert.strictEqual(staleExecData.error, 'Invalid or reused approval token.');
 
       // Fresh token successfully executes
-      mock.method(walletClient, 'sendTransaction', async () => ('0x' + '5'.padStart(64,'0')));
+      mockBroadcast(mock,walletClient,publicClient,'5');
       mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash, status: 'success' }));
       mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
         hash, from: getSenderAccount().address, input: '0x',
@@ -110,7 +106,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       const execResFresh = await submitAndPoll(`${baseUrl}/api/execute`, {
         method: 'POST',
         headers: apiHeaders,
-        body: JSON.stringify({
+        body: JSON.stringify({ password,
           intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 1 },
           confirmed: true,
           approvalToken: freshToken
@@ -119,13 +115,13 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       const freshExecData = await execResFresh.json();
       assert.strictEqual(execResFresh.status, 200);
       assert.strictEqual(freshExecData.success, true);
-      assert.strictEqual(freshExecData.hash, ('0x' + '5'.padStart(64,'0')));
+      assert.strictEqual(freshExecData.hash, testHash('5'));
 
       // Attempting to reuse the consumed token fails
       const execResReused = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
         headers: apiHeaders,
-        body: JSON.stringify({
+        body: JSON.stringify({ password,
           intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 1 },
           confirmed: true,
           approvalToken: freshToken
@@ -196,7 +192,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       const staleUsdcExec = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
         headers: apiHeaders,
-        body: JSON.stringify({
+        body: JSON.stringify({ password,
           intent: { action: 'send_usdc', amount: '25', recipient: 'Alice', confidence: 0.97 },
           confirmed: true,
           approvalToken: token1
@@ -250,6 +246,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
     it('should return read-only balance without preview or approval token for balance queries', async () => {
       mock.method(publicClient, 'getChainId', async () => 11155111);
       mock.method(publicClient, 'getBalance', async () => parseEther('4.25'));
+    mock.method(publicClient,'readContract',async()=>12000000n);
 
       deps.generateFn = async () => JSON.stringify({
         action: 'balance',
@@ -323,7 +320,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       const execRes = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
         headers: apiHeaders,
-        body: JSON.stringify({
+        body: JSON.stringify({ password,
           intent: data.intent,
           confirmed: true,
           approvalToken: ''

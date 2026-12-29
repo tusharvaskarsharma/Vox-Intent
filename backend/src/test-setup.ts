@@ -36,3 +36,12 @@ export async function submitAndPoll(url:string, options:RequestInit) {
   if(!body.pending || body.success || !body.hash)throw Error('Expected immediate pending response');
   return fetch(url.replace(/execute$/, 'tx/'+body.hash),{headers:apiHeaders});
 }
+
+import {keccak256, type Hex} from 'viem';
+export const testHash=(id:string)=>keccak256(('0x'+id.padStart(4,'0')) as Hex);
+export function mockBroadcast(mock:any,wallet:any,rpc:any,id:string,onSend=()=>{}){
+  const prepare=mock.method(wallet,'prepareTransactionRequest',async(req:any)=>req);
+  mock.method(wallet,'signTransaction',async()=> '0x'+id.padStart(4,'0'));
+  mock.method(rpc,'sendRawTransaction',async()=>{onSend();return testHash(id)});
+  return prepare;
+}

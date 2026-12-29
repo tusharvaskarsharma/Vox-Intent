@@ -1,3 +1,4 @@
+import {normalizeCommand} from './normalize';
 import { isAddress } from 'viem';
 
 /**
@@ -65,7 +66,7 @@ export function parseFallbackIntent(text: string): FallbackIntent {
     throw new Error('Failed to extract intent: Request text cannot be empty.');
   }
 
-  const trimmed = text.trim();
+  const trimmed = normalizeCommand(text);
 
   // 1. Balance Pattern Matching
   for (const pattern of BALANCE_PATTERNS) {

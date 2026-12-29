@@ -1,6 +1,5 @@
-import { Decimal128, MongoServerError } from 'mongodb';
 import { parseUnits } from 'viem';
-import { database } from './db';
+import { query } from './db';
 
 type Asset = 'ETH' | 'USDC';
 export class SpendError extends Error {}
@@ -21,33 +20,31 @@ export function limitsFor(asset:Asset) {
   return {perTx,daily};
 }
 
-const decimal=(amount:bigint)=>Decimal128.fromString(amount.toString());
-const ledger=()=>database().collection<{_id:string; units:Decimal128}>('spend');
 function key(sender:string, asset:Asset){
   return [11155111,sender.toLowerCase(),asset,new Date().toISOString().slice(0,10)].join(':');
+}
+
+export async function remaining(sender:string,asset:Asset){
+  const [row]=await query('SELECT units::text FROM spend WHERE wallet_day=$1',[key(sender,asset)]);
+  const left=limitsFor(asset).daily-BigInt(row?.units ?? '0');
+  return left>0n ? left : 0n;
 }
 
 export async function checkSpend(sender:string,asset:Asset,amount:bigint) {
   const {daily,perTx}=limitsFor(asset);
   if(amount<=0n || amount>perTx) throw new SpendError(asset+' transfer limit exceeded.');
-  const spent=await ledger().findOne({_id:key(sender,asset)});
+  const [spent]=await query('SELECT units::text FROM spend WHERE wallet_day=$1',[key(sender,asset)]);
   if(spent && BigInt(spent.units.toString())+amount>daily) throw new SpendError(asset+' daily limit exceeded.');
 }
 
-// Exact integer units in one document per wallet, asset and UTC date.
-// A competing upsert over the cap collides with the unique _id and fails closed.
 export async function reserveSpend(sender:string,asset:Asset,amount:bigint) {
   const {daily,perTx}=limitsFor(asset);
   if(amount<=0n || amount>perTx) throw new SpendError(asset+' transfer limit exceeded.');
-  const _id=key(sender,asset);
-  const filter={_id,units:{$lte:decimal(daily-amount)}};
-  const update={$inc:{units:decimal(amount)}};
-  try {
-    await ledger().updateOne(filter,update,{upsert:true,writeConcern:{w:'majority'}});
-  }catch(error){
-    if(!(error instanceof MongoServerError) || error.code!==11000)throw error;
-    // First-write races may still have room under the cap.
-    const result=await ledger().updateOne(filter,update,{writeConcern:{w:'majority'}});
-    if(!result.matchedCount)throw new SpendError(asset+' daily limit exceeded.');
-  }
+
+  const rows=await query(
+    'INSERT INTO spend(wallet_day,units) VALUES($1,$2::numeric) '+
+    'ON CONFLICT(wallet_day) DO UPDATE SET units=spend.units+EXCLUDED.units '+
+    'WHERE spend.units+EXCLUDED.units <= $3::numeric RETURNING wallet_day',
+    [key(sender,asset),amount.toString(),daily.toString()]);
+  if(!rows.length)throw new SpendError(asset+' daily limit exceeded.');
 }

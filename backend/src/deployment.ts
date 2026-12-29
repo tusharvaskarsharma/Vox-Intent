@@ -1,11 +1,5 @@
 import {isIP} from 'node:net';
 
-export function assertSafeDriver(uri:string,version:string){
-  const [major,minor]=version.split('.').map(Number);
-  if(/^mongodb\+srv:/i.test(uri.trim()) && !(major>7 || major===7 && minor>=8)){
-    throw new Error('MongoDB SRV requires driver 7.8.0 or later. Upgrade before connecting.');
-  }
-}
 
 export function deployment(env:NodeJS.ProcessEnv) {
   const production=env.NODE_ENV==='production';
@@ -13,7 +7,7 @@ export function deployment(env:NodeJS.ProcessEnv) {
   const host=env.HOST || (render?'0.0.0.0':'127.0.0.1');
   const port=Number(env.PORT ?? '3000');
   if(!Number.isInteger(port)||port<1||port>65535)throw Error('Invalid PORT.');
-  if(production && !env.MONGODB_URI?.trim())throw Error('MONGODB_URI is required in production.');
+  if(production && !env.DATABASE_URL?.trim())throw Error('DATABASE_URL is required in production.');
   const origin=env.FRONTEND_URL?.trim();
   if(production){
     if(!origin)throw Error('Set FRONTEND_URL in production.');

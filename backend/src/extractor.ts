@@ -124,8 +124,7 @@ export async function extractWithModel(
     if (geminiSuccess && geminiResult) {
         // A model can veto a request, but cannot supply or alter transfer details.
         if (geminiResult.action !== 'balance' && geminiResult.confidence >= CONFIDENCE_THRESHOLD) {
-            const normalized = text.trim().replace(/^(?:please|can you|could you)\s+/i,'').replace(/^pay\s+/i,'send ');
-            const spoken = parseFallbackIntent(normalized);
+            const spoken = parseFallbackIntent(text);
             if (spoken.action !== geminiResult.action || spoken.amount !== geminiResult.amount ||
                 spoken.recipient?.toLowerCase() !== geminiResult.recipient.toLowerCase()) {
                 throw new Error('Transfer details differ from your request. Repeat the amount, asset and contact.');

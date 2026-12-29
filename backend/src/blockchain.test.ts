@@ -28,7 +28,7 @@ describe('Blockchain Module (Local Validation)', () => {
     const tx = { asset: 'ETH', to: recipient, recipient, from: getSenderAccount().address,
       chainId: 11155111, value: parseEther('1') } as const;
     const limits = { gas: 21000n, gasPrice: 1n, maxCostWei: tx.value + 21000n, expiresAt: Date.now() + 10000 };
-    const send = mock.method(walletClient, 'sendTransaction', async () => { throw new Error('unexpected send'); });
+    const send = mock.method(walletClient, 'signTransaction', async () => { throw new Error('unexpected send'); });
     mock.method(publicClient, 'getBalance', async () => parseEther('1.5'));
     await assert.rejects(executeAndVerifyTransaction(tx, { ...limits, expiresAt: Date.now() }), /Expired/);
     await assert.rejects(executeAndVerifyTransaction(tx, { ...limits, gasPrice: 2n }), /approved limits/);

@@ -1,6 +1,6 @@
 export type Action = 'balance' | 'send_eth' | 'send_usdc';
 import { isAddress, zeroAddress } from 'viem';
-import { getContactsCollection } from './db';
+import { contacts } from './db';
 
 export interface BaseIntent {
   action: Action;
@@ -101,15 +101,12 @@ export async function validateIntent(payload: any): Promise<{ valid: true; inten
       return { valid: false, error: 'Invalid recipient' };
     }
 
-    const contacts = getContactsCollection();
+
     const normalizedName = recipient.trim();
     if (normalizedName.length > 128 || /^0x[a-f0-9]{40}$/i.test(normalizedName) || normalizedName.includes('\0')) {
       return { valid: false, error: 'Invalid recipient' };
     }
-    const escapedName = escapeRegex(normalizedName);
-    
-    // Case insensitive lookup using escaped regex
-    const matches = await contacts.find({ name: { $regex: new RegExp(`^${escapedName}$`, 'i') } }).limit(2).toArray();
+    const matches = await contacts.lookup(normalizedName);
     if (matches.length > 1) return { valid: false, error: 'Ambiguous recipient. Use a unique contact name.' };
     const [contact] = matches;
 

@@ -1,14 +1,10 @@
 import type { Express, RequestHandler } from 'express';
-import { MongoServerError, ObjectId } from 'mongodb';
 import { isAddress, zeroAddress, getAddress } from 'viem';
-import { getContactsCollection } from './db';
-import { getSenderAccount, transactions } from './blockchain';
+import { contacts, transactions } from './db';
+import { getSenderAccount } from './blockchain';
 import { report } from './access';
 import rateLimit from 'express-rate-limit';
 
-export function ensureNames(){
-  return getContactsCollection().createIndex({name:1},{unique:true,collation:{locale:'en',strength:2}});
-}
 
 export function validContact(name:unknown,address:unknown){
   return typeof name==='string' && /^[a-zA-Z0-9_-]+( [a-zA-Z0-9_-]+)*$/.test(name) &&
@@ -31,7 +27,7 @@ function distance(a:string,b:string){
 }
 
 export async function suggest(name:string){
-  const rows=await getContactsCollection().find({},{projection:{name:1}}).limit(500).toArray();
+  const rows=await contacts.names();
   const candidates=rows.map(row=>({name:row.name,score:distance(name.toLowerCase(),row.name.toLowerCase())}))
     .sort((a,b)=>a.score-b.score);
   const best=candidates[0];
@@ -42,44 +38,42 @@ export function installContacts(app:Express,onChange:()=>void,busy:()=>boolean){
   const limit=rateLimit({windowMs:60000,limit:40});
   app.get('/api/history',limit,async(_req,res)=>{
     try{
-      const history=await transactions().find({sender:getSenderAccount().address},
-        {projection:{_id:0,hash:1,asset:1,amount:1,recipient:1,createdAt:1,status:1}})
-        .sort({createdAt:-1}).limit(50).toArray();
+      const history=await transactions.history(getSenderAccount().address);
       res.json(history);
     }catch(err){report('history',err);res.status(503).json({error:'History is unavailable.'})}
   });
   app.get('/api/contacts',limit,async(_req,res)=>{
     try{
-      res.json(await getContactsCollection().find({},{projection:{name:1,walletAddress:1}}).sort({name:1}).toArray());
+      res.json(await contacts.list());
     }catch(err){report('contacts',err);res.status(503).json({error:'Contacts are unavailable.'})}
   });
   const save:RequestHandler=async(req,res)=>{
     if(busy())return res.status(409).json({error:'Wait for the current send to finish.'});
     const id=String(req.params.id || '');
-    if(req.method!=='POST' && !ObjectId.isValid(id))return res.status(400).json({error:'Invalid contact.'});
+    if(req.method!=='POST' && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id))return res.status(400).json({error:'Invalid contact.'});
     const {name,walletAddress,confirmedAddress}=req.body || {};
-    const book=getContactsCollection();
+
     try{
       if(req.method==='DELETE'){
         if(typeof confirmedAddress!=='string')return res.status(400).json({error:'Confirm the address first.'});
-        const result=await book.deleteOne({_id:new ObjectId(id),walletAddress:confirmedAddress});
-        if(!result.deletedCount)return res.status(409).json({error:'Contact changed. Refresh and review it.'});
+        const result=await contacts.remove(id,confirmedAddress);
+        if(!result)return res.status(409).json({error:'Contact changed. Refresh and review it.'});
         onChange();return res.sendStatus(204);
       }
       if(!validContact(name,walletAddress) || confirmedAddress!==walletAddress){
         return res.status(400).json({error:'Check the contact name and confirm a valid, separate wallet address.'});
       }
-      await ensureNames();
+
       const row={name,walletAddress:getAddress(walletAddress)};
       if(req.method==='POST'){
-        const result=await book.insertOne(row);
-        onChange();return res.status(201).json({...row,_id:result.insertedId});
+        const result=await contacts.insertOne(row);
+        onChange();return res.status(201).json({...row,_id:result._id});
       }
-      const result=await book.updateOne({_id:new ObjectId(id)},{$set:row});
-      if(!result.matchedCount)return res.status(404).json({error:'Contact no longer exists.'});
+      const result=await contacts.update(id,row);
+      if(!result)return res.status(404).json({error:'Contact no longer exists.'});
       onChange();res.json({...row,_id:id});
     }catch(err){
-      if(err instanceof MongoServerError && err.code===11000)return res.status(409).json({error:'That contact name is already in use.'});
+      if(err instanceof Error && 'code' in err && err.code==='23505')return res.status(409).json({error:'That contact name is already in use.'});
       report('contact change',err);res.status(503).json({error:'Could not save your changes.'});
     }
   };

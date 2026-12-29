@@ -2,18 +2,15 @@ import './test-setup';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import { validateIntent } from './intent';
-import { connectDB, closeDB, getContactsCollection } from './db';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { connectDB, closeDB, contacts, query } from './db';
 
-let mongod: MongoMemoryServer;
 
 describe('VoiceIntent Validation', () => {
   before(async () => {
-    mongod = await MongoMemoryServer.create();
-    const uri = mongod.getUri();
-    await connectDB(uri);
 
-    const collection = getContactsCollection();
+    await connectDB();
+
+    const collection = contacts;
     await collection.insertMany([
       { name: 'Rahul', walletAddress: '0x1D9f6830b29773733411736db3883cBA9a5f93AC' },
       { name: 'Alice', walletAddress: '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd' }
@@ -22,13 +19,12 @@ describe('VoiceIntent Validation', () => {
 
   after(async () => {
     await closeDB();
-    if (mongod) {
-      await mongod.stop();
-    }
   });
 
   it('rejects non-finite confidence and ambiguous or zero-address contacts', async () => {
-    const collection = getContactsCollection();
+    const collection = contacts;
+    // Simulate legacy ambiguous data in this isolated test only.
+    await query('DROP INDEX contacts_name_ci');
     await collection.insertMany([
       { name: 'Jess', walletAddress: '0x' + '1'.repeat(40) },
       { name: 'jess', walletAddress: '0x' + '2'.repeat(40) },

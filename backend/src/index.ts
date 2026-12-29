@@ -1,6 +1,6 @@
-import { checkSpend, limitsFor, SpendError } from './spending';
-import { installContacts, ensureNames, suggest, validContact } from './contacts';
-import { deployment, assertSafeDriver } from './deployment';
+import { remaining, checkSpend, limitsFor, SpendError } from './spending';
+import { installContacts, suggest, validContact } from './contacts';
+import { deployment } from './deployment';
 import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -21,11 +21,11 @@ import {
   getSepoliaUsdcAddress,
   erc20Abi,
   assertSepoliaChainId,
-  executeAndVerifyTransaction, pollTransaction, transactions
+  executeAndVerifyTransaction, pollTransaction
 } from './blockchain';
 import { evaluateRisk, FirewallConfig } from './firewall';
 import { formatEther, parseEther, formatUnits, parseUnits } from 'viem';
-import { connectDB, getContactsCollection } from './db';
+import { connectDB, contacts } from './db';
 import { installAuth, report } from './access';
 
 export interface ApprovalTokenData {
@@ -163,9 +163,10 @@ app.post('/api/process', processLimiter, async (req, res) => {
 
     const account = getSenderAccount();
 
-    const balances=await snapshot(account.address,intent.action==='send_usdc');
+    const balances=await snapshot(account.address,intent.action!=='send_eth');
     const walletBalanceEth=formatEther(balances.eth);
     if (intent.action === 'balance') {
+      const [eth,usdc]=await Promise.all([remaining(account.address,'ETH'),remaining(account.address,'USDC')]);
       const firewallConfig: FirewallConfig = {
         confidenceThreshold: CONFIDENCE_THRESHOLD,
         maxBalancePercentageThreshold: 0.5
@@ -176,6 +177,8 @@ app.post('/api/process', processLimiter, async (req, res) => {
         balance: {
           walletAddress: account.address,
           balanceEth: walletBalanceEth,
+          balanceUsdc:formatUnits(balances.usdc!,6),
+          remaining:{ETH:formatEther(eth),USDC:formatUnits(usdc,6)},
           network: 'sepolia'
         },
         risk
@@ -483,28 +486,14 @@ async function startServer() {
   getSenderAccount();
   getSepoliaUsdcAddress();
 
-  let uri = process.env.MONGODB_URI;
-  if (!uri) {
-    if ((process.env.NODE_ENV || 'development') !== 'development') throw new Error('Set MONGODB_URI outside development.');
-    console.log('MONGODB_URI not found. Starting in-memory MongoDB server for development...');
-    const { MongoMemoryServer } = await import('mongodb-memory-server');
-    const mongod = await MongoMemoryServer.create();
-    uri = mongod.getUri();
-  }
-  await connectDB(uri);
-  await transactions().createIndex({hash:1},{unique:true});
-
-  // Migrate from .env if empty
-  const collection = getContactsCollection();
-  await ensureNames();
-  const count = await collection.countDocuments();
-  if (count === 0 && process.env.ADDRESS_BOOK) {
+  await connectDB(process.env.DATABASE_URL);
+  if (process.env.ADDRESS_BOOK && !(await contacts.names()).length) {
     const envBook = JSON.parse(process.env.ADDRESS_BOOK);
     const docs = Object.entries(envBook).map(([name, address]) => ({ name, walletAddress: address as string }));
     if (docs.some(row=>!validContact(row.name,row.walletAddress)))throw Error('Invalid address book seed');
     if (docs.length > 0) {
-      await collection.insertMany(docs);
-      console.log('Migrated address book from .env to MongoDB');
+      await contacts.insertMany(docs);
+      console.log('Migrated address book from .env to Neon');
     }
   }
 
@@ -514,9 +503,8 @@ async function startServer() {
 }
 
 if (require.main === module) {
-  if(process.env.MONGODB_URI)assertSafeDriver(process.env.MONGODB_URI,require('mongodb/package.json').version);
   startServer().catch(() => {
-    console.error('Startup failed. Check the wallet, Sepolia USDC, address book and MongoDB configuration.');
+    console.error('Startup failed. Check the wallet, Sepolia USDC, address book and Neon configuration.');
     process.exit(1);
   });
 }

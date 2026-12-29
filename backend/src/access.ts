@@ -18,7 +18,7 @@ setInterval(() => {
 // Provider errors can contain complete request bodies. Only log fixed event names and known categories.
 export function report(event: string, err?: unknown) {
   const name = err instanceof Error ? err.name : '';
-  const category = ['AbortError','TimeoutError','TypeError','MongoServerError','HttpRequestError','ContractFunctionExecutionError'].includes(name) ? name : 'Error';
+  const category = ['AbortError','TimeoutError','TypeError','DatabaseError','HttpRequestError','ContractFunctionExecutionError'].includes(name) ? name : 'Error';
   console.warn('[voxintent]',event,category);
 }
 
@@ -30,15 +30,23 @@ export function installAuth(app:Express) {
   const [salt,expected] = hash.split(':').map(part=>Buffer.from(part,'hex'));
   const limit = rateLimit({windowMs:60000,limit:5,skipSuccessfulRequests:true,
     message:{error:'Too many login attempts. Wait a minute.'}});
+  const stepLimit=rateLimit({windowMs:60000,limit:5,skipSuccessfulRequests:true,
+    requestWasSuccessful:(_req,res)=>res.locals.verified===true,
+    message:{error:'Too many password attempts. Wait a minute.'}});
+  const ips=new Set<string>();
+  let checking=0;
   let active = 0;
   app.post('/api/login',limit,(req,res)=>{
     const password = req.body?.password;
     if(typeof password !== 'string' || !password || password.length>256 || Object.keys(req.body).length!==1) {
       return res.status(401).json({error:'Invalid credentials.'});
     }
-    if(active>=2) return res.status(429).json({error:'Login busy. Try again shortly.'});
+    const ip=req.ip || 'unknown';
+    if(ips.has(ip) || active>=2) return res.status(429).json({error:'Login busy. Try again shortly.'});
+    ips.add(ip);
     active++;
     scrypt(password,salt,64,options,(err,derived)=>{
+      ips.delete(ip);
       active--;
       if(err) { report('login',err); return res.status(503).json({error:'Login unavailable.'}); }
       if(!timingSafeEqual(expected,derived)) return res.status(401).json({error:'Invalid credentials.'});
@@ -52,6 +60,27 @@ export function installAuth(app:Express) {
     if(!session || session.expiresAt<=Date.now()) return res.status(401).json({error:'Sign in again.'});
     res.locals.session=session;
     next();
+  });
+  app.use(['/api/contacts','/api/execute'],(req,res,next)=>{
+    if(!['POST','PUT','DELETE'].includes(req.method))return next();
+    stepLimit(req,res,()=>{
+      const password=req.body?.password;
+      if(typeof password!=='string'||!password||password.length>256){
+        return res.status(403).json({error:'Re-enter the operator password.'});
+      }
+      delete req.body.password;
+      if(checking>=2)return res.status(429).json({error:'Password check busy. Try again.'});
+      checking++;
+      scrypt(password,salt,64,options,(err,derived)=>{
+        checking--;
+        if(err)return res.status(503).json({error:'Password verification unavailable.'});
+        const session=sessions.get(req.get('Authorization')!.slice(7));
+        if(!session || session.expiresAt<=Date.now())return res.status(401).json({error:'Sign in again.'});
+        if(!timingSafeEqual(expected,derived))return res.status(403).json({error:'Incorrect password.'});
+        res.locals.verified=true;
+        next();
+      });
+    });
   });
   app.post('/api/logout',(req,res)=>{
     sessions.delete(req.get('Authorization')!.slice(7));
