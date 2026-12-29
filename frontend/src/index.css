@@ -79,3 +79,12 @@
 .preserve-3d {
   transform-style: preserve-3d;
 }
+
+@media (max-width: 540px) {
+  .glass-card { padding: 1rem; overflow-wrap: anywhere; }
+  .glass-card .flex { min-width: 0; flex-wrap: wrap; }
+  .glass-card .font-mono { overflow-wrap: anywhere; }
+  .glass-card h2 { font-size: 1rem; }
+  .glass-card button { min-height: 44px; }
+  .glass-card input { font-size: 16px; }
+}
