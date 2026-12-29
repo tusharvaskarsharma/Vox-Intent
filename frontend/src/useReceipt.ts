@@ -2,7 +2,7 @@ import {useEffect} from 'react';
 import type {ExecuteResponse} from './Result';
 
 export function useReceipt(apiBase:string,accessToken:string,executionResult:ExecuteResponse|null,
-  setExecutionResult:(value:ExecuteResponse)=>void) {
+  setExecutionResult:(value:ExecuteResponse)=>void, signOut:()=>void) {
   const pendingHash=executionResult?.pending ? executionResult.hash : undefined;
   useEffect(()=>{
     if(!pendingHash)return;
@@ -13,6 +13,7 @@ export function useReceipt(apiBase:string,accessToken:string,executionResult:Exe
         const response=await fetch(apiBase+'/api/tx/'+pendingHash,{
           headers:{Authorization:'Bearer '+accessToken},signal:controller.signal,redirect:'error'
         });
+        if(response.status===401){if(!controller.signal.aborted)signOut();return}
         const result=await response.json();
         if(controller.signal.aborted)return;
         if(result.hash===pendingHash && (result.status==='reverted' ||
@@ -25,6 +26,6 @@ export function useReceipt(apiBase:string,accessToken:string,executionResult:Exe
     }
     timer=window.setTimeout(poll,1500);
     return ()=>{controller.abort();clearTimeout(timer)};
-  },[accessToken,apiBase,pendingHash,setExecutionResult]);
+  },[accessToken,apiBase,pendingHash,setExecutionResult,signOut]);
 
 }

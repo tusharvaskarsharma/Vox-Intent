@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useCallback, useState, useEffect, useRef } from 'react';
 import { Directory } from './Directory';
 import { Result, type ExecuteResponse } from './Result';
 import { useReceipt } from './useReceipt';
@@ -28,6 +28,8 @@ type Verdict = 'PASS' | 'WARN' | 'BLOCK';
 interface WalletBalance {
   walletAddress: string;
   balanceEth: string;
+  balanceUsdc:string;
+  remaining:{ETH:string;USDC:string};
   network: string;
 }
 
@@ -45,7 +47,7 @@ interface ApiResponse {
 }
 
 
-const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:3000';
+const apiBase = import.meta.env.VITE_API_BASE_URL;
 
 function App() {
   const [session,setSession]=useState<{token:string;expires:number}|null>(null);
@@ -54,13 +56,22 @@ function App() {
     const timer=window.setTimeout(()=>setSession(null),Math.max(0,session.expires-Date.now()));
     return ()=>clearTimeout(timer);
   },[session]);
+  const signOut=useCallback(()=>setSession(null),[]);
   if (!session) return <Login apiBase={apiBase} onLogin={(token,expires)=>setSession({token,expires})}/>;
-  return <WalletApp accessToken={session.token} signOut={()=>setSession(null)} />;
+  return <WalletApp accessToken={session.token} signOut={signOut} expires={session.expires} />;
 }
 
 function expired(time:number) {return Date.now()>=time}
 
-function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) {
+function Countdown({expires}:{expires:number}){
+  const [now,setNow]=useState(Date.now);
+  useEffect(()=>{const id=setInterval(()=>setNow(Date.now()),1000);return ()=>clearInterval(id)},[]);
+  const left=Math.max(0,Math.ceil((expires-now)/1000));
+  return <p className={left<60?'text-warn text-sm':'text-text-secondary text-sm'}>Session expires in {Math.floor(left/60)}:{String(left%60).padStart(2,'0')}</p>;
+}
+
+function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=>void;expires:number}) {
+  const passwordRef=useRef<HTMLInputElement>(null);
   const [isDarkMode, setIsDarkMode] = useState(() => {
     const theme = localStorage.getItem('theme');
     return theme === 'dark' || (!theme && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -132,7 +143,7 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
     return () => window.clearTimeout(timeout);
   }, [approvalToken, expiresAt, isExecuting]);
 
-  useReceipt(apiBase,accessToken,executionResult,setExecutionResult);
+  useReceipt(apiBase,accessToken,executionResult,setExecutionResult,signOut);
 
   const toggleTheme = () => {
     localStorage.setItem('theme', isDarkMode ? 'light' : 'dark');
@@ -181,9 +192,8 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
     setIsListening(true);
     setErrorMsg(null);
     listenOnce(new SpeechRecognition(),recognitionRef,transcript=>{
-      const updated=[textRef.current.trim(),transcript].filter(Boolean).join(' ');
-      handleTextChange(updated);
-      void handleSimulate(updated);
+      handleTextChange(transcript);
+      void handleSimulate(transcript);
     },()=>setIsListening(false),setErrorMsg);
   };
 
@@ -278,6 +288,9 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
 
     abortSpeech(recognitionRef);
     setIsListening(false);
+    const password=passwordRef.current?.value;
+    if(!password){setErrorMsg('Re-enter your password to send.');return}
+    passwordRef.current!.value='';
     setIsExecuting(true);
     try {
       const response = await fetch(`${apiBase}/api/execute`, {
@@ -286,7 +299,7 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
         redirect: 'error',
         body: JSON.stringify({
           intent,
-          confirmed: true,
+          password,confirmed: true,
           approvalToken
         })
       });
@@ -367,6 +380,7 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
         </div>
       </header>
 
+      <Countdown expires={expires}/>
       <nav className="flex items-center gap-1 mb-5 border-b border-surface-border text-sm" aria-label="Wallet views">
         {(['Wallet','Contacts','History'] as const).map(item=><button key={item}
           className={'flex-1 py-3 rounded-t-xl '+(page===item?'bg-accent/10 text-accent font-semibold':'')}
@@ -380,7 +394,7 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
       {/* Main Workflow Container */}
       <div className="space-y-6 preserve-3d" ref={cardsContainerRef}>
 
-        {page!=='Wallet'?<Directory key={page} page={page} token={accessToken} apiBase={apiBase}
+        {page!=='Wallet'?<Directory onPick={name=>{handleTextChange('Send 0.01 ETH to '+name);setPage('Wallet')}} signOut={signOut} key={page} page={page} token={accessToken} apiBase={apiBase}
           onChange={()=>{if(!executionResult)handleTextChange(textRef.current)}}/>:<>
         {/* Feature 3: Request Panel with Voice Modification & Invalidation */}
         <section className="glass-card p-6 lg:p-8 animate-card">
@@ -401,6 +415,9 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
             void fetch(apiBase+'/api/logout',{method:'POST',headers,redirect:'error'}).catch(()=>{});
             signOut();
           }}>Sign out</button>
+          <div className="flex flex-wrap gap-3 mb-3 text-sm text-accent">
+            {['Check my balance','Send 0.01 ETH to Rahul','Pay 1 USDC to Alice'].map(text=><button key={text} disabled={isProcessing||isExecuting||isListening} onClick={()=>handleTextChange(text)}>{text}</button>)}
+          </div>
           <div className="relative">
             <div className="flex flex-col sm:flex-row gap-3">
               <div className="relative flex-1">
@@ -499,7 +516,7 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
               <div className="flex justify-between items-center py-2 border-b border-surface-border/50">
                 <span className="text-sm text-text-secondary">Available Balance</span>
                 <span className="font-mono text-lg font-bold text-accent">
-                  {walletBalance.balanceEth} ETH
+                  {walletBalance.balanceEth} ETH / {walletBalance.balanceUsdc} USDC
                 </span>
               </div>
               <div className="md:col-span-2 flex flex-col md:flex-row md:justify-between md:items-center py-2 gap-2">
@@ -511,7 +528,7 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
             </div>
 
             <div className="p-3 rounded-xl bg-accent/5 border border-accent/20 text-center text-xs text-text-secondary">
-              🔒 Read-Only Query Security Invariant: Balance queries do not construct or sign transactions.
+              Remaining today (UTC) {walletBalance.remaining.ETH} ETH / {walletBalance.remaining.USDC} USDC
             </div>
           </section>
         )}
@@ -584,7 +601,8 @@ function WalletApp({accessToken,signOut}:{accessToken:string;signOut:()=>void}) 
               </button>
             </div>
 
-            <button
+              <label>Operator password<input key={approvalToken} ref={passwordRef} type="password" autoComplete="off" maxLength={256} className="input-field my-3" /></label>
+              <button
               className="w-full bg-success hover:bg-success/90 text-white shadow-lg shadow-success/30 hover:shadow-success/40 py-4 rounded-xl font-bold text-lg transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 disabled:pointer-events-none flex items-center justify-center gap-3 cursor-pointer"
               onClick={handleExecute}
               disabled={isExecuting}

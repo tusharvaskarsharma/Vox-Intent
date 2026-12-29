@@ -8,7 +8,7 @@ export function Result({result}:{result:ExecuteResponse}){
   const {pending,success,hash,error,checklist,balanceVerification:details}=result;
   return <section aria-live="polite" className="glass-card p-5 space-y-3">
     <h2 className="text-xl font-bold">{pending?'Waiting for confirmation':success?'Transfer confirmed':'Transfer update'}</h2>
-    <p>{error || (pending?'Your transaction was submitted. Do not send it again.':result.message)}</p>
+    <p>{error || (pending?'Broadcast status is pending. Keep the hash and do not send again.':result.message)}</p>
     {hash && <a className="block text-accent font-mono text-sm break-all" href={'https://sepolia.etherscan.io/tx/'+hash} target="_blank" rel="noreferrer">{hash}</a>}
     {details?.status==='mismatch' && <p className="text-warn">The balance changes differ from the expected amounts. Review other wallet activity.</p>}
     {checklist?.map(item=><div key={item.id} className="flex justify-between gap-3 text-sm">

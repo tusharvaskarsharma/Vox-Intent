@@ -1,3 +1,4 @@
+import {normalizeCommand} from './normalize';
 export interface Intent {
   action: 'balance' | 'send_eth' | 'send_usdc';
   amount?: string;
@@ -88,7 +89,8 @@ export function detectMismatches(
 
   const comparisons: FieldComparison[] = [];
   const discrepancies: string[] = [];
-  const transfer = originalText.trim().match(/^(?:(?:please|can you|could you)\s+)?(?:send|transfer|pay)\s+(\d+(?:\.\d+)?)\s+(eth|ether|usdc)\s+to\s+(.+?)\.?$/i);
+  originalText=normalizeCommand(originalText);
+  const transfer = originalText.match(/^(?:(?:please|can you|could you)\s+)?(?:send|transfer|pay)\s+(\d+(?:\.\d+)?)\s+(eth|ether|usdc)\s+to\s+(.+?)\.?$/i);
 
   // 1. Action Check
   let voiceAction = 'Unknown';
