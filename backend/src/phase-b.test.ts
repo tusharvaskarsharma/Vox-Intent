@@ -1,8 +1,8 @@
-import './test-setup';
+import { submitAndPoll, apiHeaders } from './test-setup';
 import { describe, it, before, after, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
 import { app, approvalTokens } from './index';
-import { publicClient, walletClient, CIRCLE_SEPOLIA_USDC_ADDRESS } from './blockchain';
+import { getSenderAccount, publicClient, walletClient, CIRCLE_SEPOLIA_USDC_ADDRESS } from './blockchain';
 import { deps } from './extractor';
 import { parseEther, parseUnits } from 'viem';
 import { MongoMemoryServer } from 'mongodb-memory-server';
@@ -57,7 +57,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res1 = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 0.05 ETH to Rahul' })
       });
       const data1 = await res1.json();
@@ -75,7 +75,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res2 = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 0.1 ETH to Rahul' })
       });
       const data2 = await res2.json();
@@ -87,30 +87,31 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       // Attempting to execute revised 0.1 ETH intent with the stale token (which was bound to 0.05 ETH) MUST fail
       const execResStale = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({
-          intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.98 },
+          intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 1 },
           confirmed: true,
           approvalToken: staleToken
         })
       });
       const staleExecData = await execResStale.json();
       assert.strictEqual(execResStale.status, 403);
-      assert.strictEqual(staleExecData.error, 'Mismatched approval token details.');
+      assert.strictEqual(staleExecData.error, 'Invalid or reused approval token.');
 
       // Fresh token successfully executes
-      mock.method(walletClient, 'sendTransaction', async () => '0xfreshhash123');
-      mock.method(publicClient, 'waitForTransactionReceipt', async () => ({ status: 'success' }));
-      mock.method(publicClient, 'getTransaction', async () => ({
+      mock.method(walletClient, 'sendTransaction', async () => ('0x' + '5'.padStart(64,'0')));
+      mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash, status: 'success' }));
+      mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+        hash, from: getSenderAccount().address, input: '0x',
         to: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
         value: parseEther('0.1')
       }));
 
-      const execResFresh = await fetch(`${baseUrl}/api/execute`, {
+      const execResFresh = await submitAndPoll(`${baseUrl}/api/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({
-          intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.98 },
+          intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 1 },
           confirmed: true,
           approvalToken: freshToken
         })
@@ -118,14 +119,14 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       const freshExecData = await execResFresh.json();
       assert.strictEqual(execResFresh.status, 200);
       assert.strictEqual(freshExecData.success, true);
-      assert.strictEqual(freshExecData.hash, '0xfreshhash123');
+      assert.strictEqual(freshExecData.hash, ('0x' + '5'.padStart(64,'0')));
 
       // Attempting to reuse the consumed token fails
       const execResReused = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({
-          intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.98 },
+          intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 1 },
           confirmed: true,
           approvalToken: freshToken
         })
@@ -140,6 +141,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
     it('should reprocess revised request from ETH to USDC and issue fresh token with USDC contract bindings', async () => {
       mock.method(publicClient, 'getChainId', async () => 11155111);
       mock.method(publicClient, 'getBalance', async () => parseEther('2')); // Enough ETH for gas
+      mock.method(publicClient, 'call', async () => ({ data: '0x' + '1'.padStart(64, '0') }));
       mock.method(publicClient, 'readContract', async ({ functionName }: any) => {
         if (functionName === 'decimals') return 6;
         if (functionName === 'balanceOf') return parseUnits('100', 6);
@@ -158,7 +160,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res1 = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 0.05 ETH to Alice' })
       });
       const data1 = await res1.json();
@@ -176,7 +178,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res2 = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 25 USDC to Alice' })
       });
       const data2 = await res2.json();
@@ -185,12 +187,15 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       assert.strictEqual(data2.preview.contractAddress?.toLowerCase(), CIRCLE_SEPOLIA_USDC_ADDRESS.toLowerCase());
       assert.strictEqual(data2.preview.amount, '25');
       assert.strictEqual(data2.preview.amountRaw, '25000000');
+      assert.ok(data2.approvalToken);
+      assert.ok(!approvalTokens.has(token1));
+      assert.ok(approvalTokens.has(data2.approvalToken));
       assert.notStrictEqual(token1, data2.approvalToken);
 
       // Verify token1 cannot be used for USDC execution
       const staleUsdcExec = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({
           intent: { action: 'send_usdc', amount: '25', recipient: 'Alice', confidence: 0.97 },
           confirmed: true,
@@ -199,7 +204,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       });
       const staleUsdcData = await staleUsdcExec.json();
       assert.strictEqual(staleUsdcExec.status, 403);
-      assert.strictEqual(staleUsdcData.error, 'Mismatched approval token asset.');
+      assert.strictEqual(staleUsdcData.error, 'Invalid or reused approval token.');
     });
   });
 
@@ -219,7 +224,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 0.02 ETH to Rahul' })
       });
       const data = await res.json();
@@ -253,7 +258,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'What is my balance?' })
       });
       const data = await res.json();
@@ -281,7 +286,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 1 ETH to UnknownContact123' })
       });
       const data = await res.json();
@@ -306,7 +311,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 0.8 ETH to Rahul' })
       });
       const data = await res.json();
@@ -317,7 +322,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
       // Attempting to execute with empty or missing token must be denied
       const execRes = await fetch(`${baseUrl}/api/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({
           intent: data.intent,
           confirmed: true,
@@ -346,7 +351,7 @@ describe('VoxIntent Phase B: Remediation Verification', () => {
 
       const res = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({ text: 'Send 1 ETH to Rahul' })
       });
       const data = await res.json();

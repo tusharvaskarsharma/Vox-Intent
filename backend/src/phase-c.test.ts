@@ -1,4 +1,4 @@
-import './test-setup';
+import { submitAndPoll, apiHeaders, sessionId } from './test-setup';
 import { describe, it, before, after, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
 import { app, approvalTokens } from './index';
@@ -56,6 +56,7 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
       : parseUnits(opts.amount, 6).toString();
 
     approvalTokens.set(token, {
+      sessionId,
       asset: opts.asset,
       contractAddress: opts.contractAddress,
       sender: account.address.toLowerCase(),
@@ -69,6 +70,37 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     });
     return token;
   }
+
+  it('preserves the broadcast hash if receipt identity or transaction verification fails', async () => {
+    const hash = '0x' + '1'.repeat(64);
+    mock.method(publicClient, 'getChainId', async () => 11155111);
+    mock.method(publicClient, 'getBalance', async () => parseEther('10'));
+    mock.method(publicClient, 'estimateGas', async () => 21000n);
+    mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
+    mock.method(walletClient, 'sendTransaction', async () => hash);
+    let replaced = true;
+    mock.method(publicClient, 'getTransactionReceipt', async () => ({
+      transactionHash: replaced ? '0xother' : hash, status: 'success'
+    }));
+    mock.method(publicClient, 'getTransaction', async () => { throw new Error('provider-secret'); });
+    for (const mismatch of [true, false]) {
+      replaced = mismatch;
+      const approvalToken = createApprovalToken({
+        asset: 'ETH', amount: '0.1', recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac'
+      });
+      const res = await submitAndPoll(baseUrl + '/api/execute', {
+        method: 'POST', headers: apiHeaders, body: JSON.stringify({
+          intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
+          confirmed: true, approvalToken
+        })
+      });
+      const data = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(data.pending,true);
+      assert.equal(data.hash, hash);
+      assert.ok(!data.success && !JSON.stringify(data).includes('provider-secret'));
+    }
+  });
 
   it('1. Successful ETH transfer including gas accounting', async () => {
     const token = createApprovalToken({
@@ -96,22 +128,23 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
     mock.method(walletClient, 'sendTransaction', async () => {
       isBroadcasted = true;
-      return '0xethsuccesshash123';
+      return ('0x' + '6'.padStart(64,'0'));
     });
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash,
       status: 'success',
       blockNumber: 1234567n,
       gasUsed,
       effectiveGasPrice
     }));
-    mock.method(publicClient, 'getTransaction', async () => ({
+    mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+      hash, from: getSenderAccount().address, input: '0x',
       to: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       value: transferValue
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -123,7 +156,7 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     assert.strictEqual(res.status, 200);
     assert.strictEqual(data.success, true);
     assert.strictEqual(data.pending, false);
-    assert.strictEqual(data.hash, '0xethsuccesshash123');
+    assert.strictEqual(data.hash, ('0x' + '6'.padStart(64,'0')));
 
     // Verification Checklist checks
     assert.ok(Array.isArray(data.checklist));
@@ -173,6 +206,8 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     mock.method(publicClient, 'estimateGas', async () => 65000n);
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
 
+    mock.method(publicClient, 'call', async () => ({ data: '0x' + '1'.padStart(64, '0') }));
+
     mock.method(publicClient, 'readContract', async (params: any) => {
       if (params.functionName === 'decimals') return 6;
       if (params.functionName === 'balanceOf') {
@@ -188,22 +223,32 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
 
     mock.method(walletClient, 'sendTransaction', async () => {
       isBroadcasted = true;
-      return '0xusdcsuccesshash123';
+      return ('0x' + '7'.padStart(64,'0'));
     });
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash,
       status: 'success',
       blockNumber: 1234568n,
+      logs:[{
+        address:CIRCLE_SEPOLIA_USDC_ADDRESS,
+        topics:[
+          require('viem').toEventSelector('Transfer(address,address,uint256)'),
+          require('viem').pad(getSenderAccount().address),
+          require('viem').pad('0x1d9f6830b29773733411736db3883cba9a5f93ac')
+        ],
+        data:require('viem').toHex(transferUnits,{size:32})
+      }],
       gasUsed,
       effectiveGasPrice
     }));
-    mock.method(publicClient, 'getTransaction', async () => ({
+    mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+      hash, from: getSenderAccount().address, value: 0n,
       to: CIRCLE_SEPOLIA_USDC_ADDRESS,
       input: '0xa9059cbb0000000000000000000000001d9f6830b29773733411736db3883cba9a5f93ac00000000000000000000000000000000000000000000000000000000017d7840'
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_usdc', amount: '25', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -214,7 +259,7 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     const data = await res.json();
     assert.strictEqual(res.status, 200);
     assert.strictEqual(data.success, true);
-    assert.strictEqual(data.hash, '0xusdcsuccesshash123');
+    assert.strictEqual(data.hash, ('0x' + '7'.padStart(64,'0')));
 
     // Checklist checks
     for (const item of data.checklist) {
@@ -243,11 +288,11 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     let getBalanceCallCount = 0;
     mock.method(publicClient, 'getBalance', async () => {
       getBalanceCallCount++;
-      // Calls 1, 2, 3 succeed for validation and transaction construction
-      if (getBalanceCallCount <= 3) {
+      // The shared balance snapshot succeeds
+      if (getBalanceCallCount <= 1) {
         return parseEther('10');
       }
-      // Call 4: pre-execution balance read immediately before broadcast fails
+      // Call 2: pre-execution balance read immediately before broadcast fails
       throw new Error('RPC connection dropped reading pre-execution balance');
     });
 
@@ -261,9 +306,9 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
       return '0xshouldneverbebroadcast';
     });
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -300,22 +345,23 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
     mock.method(walletClient, 'sendTransaction', async () => {
       isBroadcasted = true;
-      return '0xinconclusivehash123';
+      return ('0x' + '8'.padStart(64,'0'));
     });
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash,
       status: 'success',
       blockNumber: 1234569n,
       gasUsed: 21000n,
       effectiveGasPrice: 2000000000n
     }));
-    mock.method(publicClient, 'getTransaction', async () => ({
+    mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+      hash, from: getSenderAccount().address, input: '0x',
       to: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       value: parseEther('0.1')
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -326,7 +372,7 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     const data = await res.json();
     assert.strictEqual(res.status, 200);
     assert.strictEqual(data.success, true);
-    assert.strictEqual(data.hash, '0xinconclusivehash123');
+    assert.strictEqual(data.hash, ('0x' + '8'.padStart(64,'0')));
 
     // Receipt is confirmed, but balance check is inconclusive
     const receiptItem = data.checklist.find((c: any) => c.id === 'receipt');
@@ -362,22 +408,23 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
     mock.method(walletClient, 'sendTransaction', async () => {
       isBroadcasted = true;
-      return '0xmismatchhash123';
+      return ('0x' + '9'.padStart(64,'0'));
     });
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash,
       status: 'success',
       blockNumber: 1234570n,
       gasUsed: 21000n,
       effectiveGasPrice: 2000000000n
     }));
-    mock.method(publicClient, 'getTransaction', async () => ({
+    mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+      hash, from: getSenderAccount().address, input: '0x',
       to: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       value: parseEther('0.1')
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -388,7 +435,7 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     const data = await res.json();
     assert.strictEqual(res.status, 200);
     assert.strictEqual(data.success, true);
-    assert.strictEqual(data.hash, '0xmismatchhash123');
+    assert.strictEqual(data.hash, ('0x' + '9'.padStart(64,'0')));
 
     // Receipt confirmed, but balance item failed
     const receiptItem = data.checklist.find((c: any) => c.id === 'receipt');
@@ -412,16 +459,16 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     mock.method(publicClient, 'getChainId', async () => 11155111);
     mock.method(publicClient, 'estimateGas', async () => 21000n);
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
-    mock.method(walletClient, 'sendTransaction', async () => '0xpendingbroadcast123');
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => {
+    mock.method(walletClient, 'sendTransaction', async () => ('0x' + 'a'.padStart(64,'0')));
+    mock.method(publicClient, 'getTransactionReceipt', async () => {
       const err = new Error('Timed out waiting for transaction receipt');
       err.name = 'WaitForTransactionReceiptTimeoutError';
       throw err;
     });
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -433,11 +480,11 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     assert.strictEqual(res.status, 200);
     assert.strictEqual(data.pending, true);
     assert.strictEqual(data.success, false);
-    assert.strictEqual(data.hash, '0xpendingbroadcast123');
+    assert.strictEqual(data.hash, ('0x' + 'a'.padStart(64,'0')));
 
     // Clear user message
-    assert.ok(data.message.includes('confirmation timed out'));
-    assert.ok(data.message.includes('receipt and balance verification pending'));
+    assert.ok(data.message.includes('Transaction broadcast'));
+    assert.ok(data.message.includes('Check the receipt'));
 
     // Checklist: hash is passed, all others MUST be pending
     const hashItem = data.checklist.find((c: any) => c.id === 'hash');
@@ -463,14 +510,14 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     mock.method(publicClient, 'getChainId', async () => 11155111);
     mock.method(publicClient, 'estimateGas', async () => 21000n);
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
-    mock.method(walletClient, 'sendTransaction', async () => '0xrevertedhash123');
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({
+    mock.method(walletClient, 'sendTransaction', async () => ('0x' + '4'.padStart(64,'0')));
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash,
       status: 'reverted'
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -508,22 +555,23 @@ describe('VoxIntent Phase C: Post-Execution Balance Verification and Checklist',
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n);
     mock.method(walletClient, 'sendTransaction', async () => {
       isBroadcasted = true;
-      return '0xconsistencyhash123';
+      return ('0x' + 'b'.padStart(64,'0'));
     });
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash,
       status: 'success',
       blockNumber: 1234571n,
       gasUsed,
       effectiveGasPrice
     }));
-    mock.method(publicClient, 'getTransaction', async () => ({
+    mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+      hash, from: getSenderAccount().address, input: '0x',
       to: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       value: transferValue
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,

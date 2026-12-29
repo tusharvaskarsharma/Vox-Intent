@@ -130,6 +130,10 @@ describe('USDC Intent Firewall Evaluation', () => {
     simulationStatus: 'success'
   };
 
+  it('blocks when the USDC balance is unavailable', () => {
+    assert.equal(evaluateRisk(usdcIntent, validResolved, validUsdcPreview, '1', config).verdict, 'BLOCK');
+  });
+
   it('should PASS when valid USDC conditions are met', () => {
     const result = evaluateRisk(usdcIntent, validResolved, validUsdcPreview, '1.0', config, '100');
     assert.strictEqual(result.verdict, 'PASS');

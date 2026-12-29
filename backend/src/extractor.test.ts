@@ -1,7 +1,7 @@
 import './test-setup';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { extractIntent, deps } from './extractor';
+import { extractWithModel as extractIntent, deps } from './extractor';
 
 describe('Intent Extractor', () => {
     let originalGenerateFn: any;
@@ -12,6 +12,16 @@ describe('Intent Extractor', () => {
 
     afterEach(() => {
         deps.generateFn = originalGenerateFn;
+    });
+
+    it('refuses confident model transfers that change or invent user instructions', async () => {
+        deps.generateFn = async () => JSON.stringify({
+            action: 'send_eth', amount: '1', recipient: 'Alice', confidence: 1
+        });
+        for (const text of ['Check my balance', 'Send 10 ETH to Alice', 'Send 1 USDC to Alice',
+                            'Send 1 ETH to Bob', 'Do not send 1 ETH to Alice']) {
+            await assert.rejects(extractIntent(text), /Failed to extract intent|Transfer details differ/);
+        }
     });
 
     it('should extract a valid send_eth intent', async () => {
@@ -63,7 +73,7 @@ describe('Intent Extractor', () => {
         );
     });
 
-    it('should prefer Gemini result when Gemini succeeds and not silently use regex', async () => {
+    it('model path preserves low confidence instead of replacing it with a fallback', async () => {
         // Even if user says "Send 0.01 ETH to Alice", if Gemini extracts confidence 0.88, Gemini result stands
         deps.generateFn = async () => JSON.stringify({
             action: 'send_eth',

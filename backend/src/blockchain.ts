@@ -1,6 +1,10 @@
+import { matchesTransfer, pinnedUsdc } from './receipts';
+import { reserveSpend } from './spending';
+import { database } from './db';
+import { report } from './access';
 import dotenv from 'dotenv';
 import path from 'path';
-import { createPublicClient, http, parseEther, parseUnits, formatEther, formatUnits, isAddress, createWalletClient, encodeFunctionData } from 'viem';
+import { createPublicClient, http, parseEther, parseUnits, formatEther, formatUnits, isAddress, zeroAddress, decodeFunctionResult, createWalletClient, encodeFunctionData } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { sepolia } from 'viem/chains';
 import { SendIntent } from './intent';
@@ -16,7 +20,7 @@ export const publicClient = createPublicClient({
   transport: http(rpcUrl),
 });
 
-export const CIRCLE_SEPOLIA_USDC_ADDRESS = '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238' as const;
+export const CIRCLE_SEPOLIA_USDC_ADDRESS = pinnedUsdc;
 
 export function getSepoliaUsdcAddress(): `0x${string}` {
   const configured = process.env.SEPOLIA_USDC_CONTRACT_ADDRESS;
@@ -82,24 +86,26 @@ export interface UnsignedTransaction {
 
 export async function constructUnsignedTransaction(
   intent: SendIntent,
-  resolvedAddress: string
+  resolvedAddress: string,
+  balances?: {eth:bigint;usdc?:bigint}
 ): Promise<UnsignedTransaction> {
-  await assertSepoliaChainId();
+  if (!balances) await assertSepoliaChainId(); // supplied snapshots include the chain check
 
   // Validate Ethereum recipient address
-  if (!isAddress(resolvedAddress)) {
+  if (!isAddress(resolvedAddress) || resolvedAddress === zeroAddress) {
     throw new Error('Invalid Ethereum recipient address');
   }
 
-  // Known recipient is checked via resolution presence
-  if (!resolvedAddress) {
-    throw new Error('Recipient address is required');
-  }
-
   const account = getSenderAccount();
+  if (resolvedAddress.toLowerCase() === account.address.toLowerCase()) {
+    throw new Error('Transfers to the sending wallet are unsupported.');
+  }
   const amountStr = intent.amount;
 
   if (intent.action === 'send_eth') {
+    if ((amountStr.split('.')[1]?.length ?? 0) > 18) {
+      throw new Error('ETH amounts cannot exceed 18 decimal places');
+    }
     let amountInWei: bigint;
     try {
       amountInWei = parseEther(amountStr);
@@ -111,7 +117,7 @@ export async function constructUnsignedTransaction(
       throw new Error('Amount must be strictly positive');
     }
 
-    const balance = await publicClient.getBalance({ address: account.address });
+    const balance = balances?.eth ?? await publicClient.getBalance({ address: account.address });
 
     // Validate sufficient wallet balance using canonical integer units
     if (balance < amountInWei) {
@@ -166,7 +172,7 @@ export async function constructUnsignedTransaction(
     // Verify sender has enough USDC for the transfer
     let usdcBalance: bigint;
     try {
-      usdcBalance = await publicClient.readContract({
+      usdcBalance = balances?.usdc ?? await publicClient.readContract({
         address: usdcAddress,
         abi: erc20Abi,
         functionName: 'balanceOf',
@@ -181,7 +187,7 @@ export async function constructUnsignedTransaction(
     }
 
     // Verify sender has enough native Sepolia ETH for gas
-    const ethBalance = await publicClient.getBalance({ address: account.address });
+    const ethBalance = balances?.eth ?? await publicClient.getBalance({ address: account.address });
     if (ethBalance <= 0n) {
       throw new Error(`Insufficient ETH for gas: account has 0 ETH.`);
     }
@@ -220,6 +226,9 @@ export interface TransactionPreview {
   amountEth: string;
   estimatedGas: string;
   gasCostEth?: string;
+  gasPriceWei?: string;
+  gasLimit?: string;
+  maxFeePerGas?: string;
   totalCostEth: string;
   simulationStatus: 'success' | 'failed';
   failureReason?: string;
@@ -233,7 +242,8 @@ export async function assertSepoliaChainId(): Promise<void> {
 }
 
 export async function simulateAndPreviewTransaction(
-  unsignedTx: UnsignedTransaction
+  unsignedTx: UnsignedTransaction,
+  approved?: {gasLimit?:string;maxFeePerGas?:string}
 ): Promise<TransactionPreview> {
   const asset = unsignedTx.asset || 'ETH';
   const recipient = (unsignedTx.recipient || unsignedTx.to) as `0x${string}`;
@@ -245,15 +255,29 @@ export async function simulateAndPreviewTransaction(
   let failureReason: string | undefined;
 
   try {
+    // A successful gas estimate alone cannot establish the ERC-20 return value.
+    if (asset === 'USDC') {
+      const { data } = await publicClient.call({
+        account: unsignedTx.from,
+        to: unsignedTx.to,
+        data: unsignedTx.data,
+        value: unsignedTx.value
+      });
+      if (!data || decodeFunctionResult({ abi: erc20Abi, functionName: 'transfer', data }) !== true) {
+        throw new Error('USDC transfer simulation was unsuccessful');
+      }
+    }
     estimatedGas = await publicClient.estimateGas({
       account: unsignedTx.from,
       to: unsignedTx.to,
       value: unsignedTx.value,
       data: unsignedTx.data,
     });
-  } catch (error: any) {
+    if (estimatedGas <= 0n) throw new Error('Invalid gas estimate');
+  } catch (error) {
+    report('simulation',error);
     simulationStatus = 'failed';
-    failureReason = error.message || 'Simulation failed';
+    failureReason = 'Execution reverted or simulation unavailable.';
   }
 
   let gasPrice: bigint | null = null;
@@ -261,10 +285,11 @@ export async function simulateAndPreviewTransaction(
     gasPrice = await publicClient.getGasPrice();
   } catch (e: any) {
     simulationStatus = 'failed';
-    failureReason = failureReason || `Failed to retrieve gas price: ${e?.message || 'RPC error'}`;
+    report('gas price',e);
+    failureReason ||= 'Failed to retrieve gas price from RPC';
   }
 
-  if (gasPrice === null) {
+  if (gasPrice === null || gasPrice <= 0n) {
     simulationStatus = 'failed';
     failureReason = failureReason || 'Failed to retrieve gas price from RPC';
   }
@@ -290,7 +315,9 @@ export async function simulateAndPreviewTransaction(
 
   const gasCostWei = estimatedGas * gasPrice!;
   const gasCostEth = formatEther(gasCostWei);
-  const totalEthCostWei = asset === 'ETH' ? gasCostWei + unsignedTx.value : gasCostWei;
+  const gasLimit = approved?.gasLimit ? BigInt(approved.gasLimit) : (estimatedGas * 110n + 99n) / 100n;
+  const maxFeePerGas = approved?.maxFeePerGas ? BigInt(approved.maxFeePerGas) : (gasPrice! * 120n + 99n) / 100n;
+  const totalEthCostWei = unsignedTx.value + gasLimit * maxFeePerGas;
 
   return {
     network: 'sepolia',
@@ -303,6 +330,9 @@ export async function simulateAndPreviewTransaction(
     amountEth: asset === 'ETH' ? tokenAmount : '0',
     estimatedGas: estimatedGas.toString(),
     gasCostEth,
+    gasPriceWei: gasPrice!.toString(),
+    gasLimit: gasLimit.toString(),
+    maxFeePerGas: maxFeePerGas.toString(),
     totalCostEth: formatEther(totalEthCostWei),
     simulationStatus: 'success',
   };
@@ -328,83 +358,97 @@ export interface ExecutionResult {
   balanceVerification: BalanceVerificationDetails;
 }
 
+// Only fixed, user-safe messages from this class are exposed by the HTTP layer.
+export class ExecutionError extends Error {
+  constructor(message: string, readonly status = 500, readonly hash?: string) {
+    super(message);
+  }
+}
+
 export async function executeAndVerifyTransaction(
-  intent: SendIntent,
-  resolvedAddress: string
+  unsignedTx: UnsignedTransaction,
+  limits: { gas: bigint; gasPrice: bigint; maxCostWei: bigint; expiresAt: number }
 ): Promise<ExecutionResult> {
-  await assertSepoliaChainId();
-  const unsignedTx = await constructUnsignedTransaction(intent, resolvedAddress);
   const account = getSenderAccount();
+  const resolvedAddress = unsignedTx.recipient;
+  const totalCost = unsignedTx.value + limits.gas * limits.gasPrice;
+  if (!resolvedAddress || unsignedTx.from !== account.address || unsignedTx.chainId !== sepolia.id ||
+      limits.gas <= 0n || limits.gasPrice <= 0n || totalCost > limits.maxCostWei) {
+    throw new ExecutionError('Transaction is outside the approved limits.', 403);
+  }
 
   // 1. Capture pre-execution balances immediately before signing/broadcast
   // Fail closed if balance queries fail - never assume or report zero balance on error
-  let preSenderEth: bigint;
-  try {
-    preSenderEth = await publicClient.getBalance({ address: account.address });
-    if (typeof preSenderEth !== 'bigint') {
-      throw new Error('Non-integer balance returned from RPC');
-    }
-  } catch (err: any) {
-    throw new Error(`Failed to capture pre-execution ETH balance before broadcast: ${err.message}`);
-  }
-
-  let preSenderUsdc: bigint | undefined;
-  let preRecipientUsdc: bigint | undefined;
-  const usdcAddress = unsignedTx.asset === 'USDC' ? getSepoliaUsdcAddress() : undefined;
-
-  if (unsignedTx.asset === 'USDC') {
-    try {
-      preSenderUsdc = await publicClient.readContract({
-        address: usdcAddress!,
-        abi: erc20Abi,
-        functionName: 'balanceOf',
-        args: [account.address],
-      });
-      if (typeof preSenderUsdc !== 'bigint') {
-        throw new Error('Non-integer sender USDC balance returned from RPC');
-      }
-    } catch (err: any) {
-      throw new Error(`Failed to capture pre-execution sender USDC balance before broadcast: ${err.message}`);
-    }
-
-    try {
-      preRecipientUsdc = await publicClient.readContract({
-        address: usdcAddress!,
-        abi: erc20Abi,
-        functionName: 'balanceOf',
-        args: [resolvedAddress as `0x${string}`],
-      });
-      if (typeof preRecipientUsdc !== 'bigint') {
-        throw new Error('Non-integer recipient USDC balance returned from RPC');
-      }
-    } catch (err: any) {
-      throw new Error(`Failed to capture pre-execution recipient USDC balance before broadcast: ${err.message}`);
-    }
-  }
-
-  // Broadcast transaction
-  const hash = await walletClient.sendTransaction({
-    account,
-    to: unsignedTx.to,
-    data: unsignedTx.data,
-    value: unsignedTx.value,
-    chain: sepolia
+  const usdcAddress = unsignedTx.asset==='USDC' ? getSepoliaUsdcAddress() : undefined;
+  const tokenBalance=(address:`0x${string}`)=>usdcAddress ? publicClient.readContract({
+    address:usdcAddress,abi:erc20Abi,functionName:'balanceOf',args:[address]
+  }):undefined;
+  const [preSenderEth,preSenderUsdc,preRecipientUsdc]=await Promise.all([
+    publicClient.getBalance({address:account.address}),tokenBalance(account.address),tokenBalance(resolvedAddress)
+  ]).catch(error=>{
+    report('preflight balances',error);
+    throw new ExecutionError('Failed to capture pre-execution ETH balance before broadcast');
   });
+  if(typeof preSenderEth!=='bigint' || (usdcAddress &&
+    (typeof preSenderUsdc!=='bigint' || typeof preRecipientUsdc!=='bigint'))) {
+    throw new ExecutionError('Wallet balances unavailable.');
+  }
+  if (Date.now() >= limits.expiresAt) throw new ExecutionError('Expired approval token.', 403);
+  if (preSenderEth < totalCost ||
+      (unsignedTx.asset === 'ETH' && unsignedTx.value * 2n > preSenderEth) ||
+      (unsignedTx.asset === 'USDC' && unsignedTx.tokenAmountUnits! * 2n > preSenderUsdc!)) {
+    throw new ExecutionError('Wallet balance changed beyond the approved policy.', 403);
+  }
 
-  let receipt: any;
+  await reserveSpend(account.address,unsignedTx.asset || 'ETH',unsignedTx.tokenAmountUnits ?? unsignedTx.value);
+  if (Date.now() >= limits.expiresAt) throw new ExecutionError('Expired approval token.',403);
+  // Sign the exact re-simulated payload. Do not let the client re-estimate fees.
+  let hash: `0x${string}`;
   try {
-    receipt = await publicClient.waitForTransactionReceipt({ hash });
-  } catch (receiptErr: any) {
-    // Preserve clear handling of actual on-chain reverts if thrown by client during wait
-    if (
-      receiptErr.name === 'TransactionRevertedError' ||
-      receiptErr.message?.toLowerCase().includes('revert')
-    ) {
-      throw new Error('Transaction reverted on-chain');
-    }
+    hash = await walletClient.sendTransaction({
+      account,
+      to: unsignedTx.to,
+      data: unsignedTx.data,
+      value: unsignedTx.value,
+      gas: limits.gas,
+      maxFeePerGas: limits.gasPrice,
+      maxPriorityFeePerGas: limits.gasPrice / 10n,
+      type: 'eip1559',
+      chain: sepolia
+    });
+  } catch {
+    throw new ExecutionError('Broadcast status unknown. Check the wallet before resubmitting.', 502);
+  }
 
-    // Receipt wait timed out or failed to retrieve receipt after successful broadcast.
-    // Do NOT retry or rebroadcast; return pending confirmation without premature verification.
+  const record:Tracked = {
+    hash,sender:account.address,asset:unsignedTx.asset!,recipient:resolvedAddress,
+    amount:unsignedTx.tokenAmount!,createdAt:new Date(),status:'pending',
+    to:unsignedTx.to,data:unsignedTx.data || '0x',value:unsignedTx.value.toString(),
+    units:(unsignedTx.tokenAmountUnits ?? unsignedTx.value).toString(),preEth:preSenderEth.toString(),
+    preUsdc:preSenderUsdc?.toString(),preRecipient:preRecipientUsdc?.toString()
+  };
+  try {
+    await transactions().updateOne({hash},{$setOnInsert:record},{upsert:true,writeConcern:{w:'majority'}});
+  } catch(error) {
+    report('recording broadcast',error);
+    unsaved.set(hash,record);
+  }
+  return pendingResult(record);
+}
+
+type Hex=`0x${string}`;
+export type Tracked = {
+  hash:Hex; sender:Hex; recipient:Hex; asset:'ETH'|'USDC'; amount:string; createdAt:Date;
+  status:'pending'|'confirmed'|'reverted'; to:Hex; data:Hex; value:string; units:string;
+  preEth:string; preUsdc?:string; preRecipient?:string; result?:ExecutionResult;
+};
+export const transactions=()=>database().collection<Tracked>('transactions');
+const unsaved=new Map<string,Tracked>();
+
+function pendingResult(row:Tracked):ExecutionResult {
+  const {hash}=row;
+  const preSenderEth=row.preEth,preSenderUsdc=row.preUsdc,preRecipientUsdc=row.preRecipient;
+  const unsignedTx={asset:row.asset,value:row.value,tokenAmountUnits:row.units};
     const pendingChecklist: VerificationChecklistItem[] = [
       {
         id: 'hash',
@@ -442,8 +486,8 @@ export async function executeAndVerifyTransaction(
       status: 'pending',
       asset: unsignedTx.asset || 'ETH',
       preSenderEth: preSenderEth.toString(),
-      preSenderUsdc: preSenderUsdc !== undefined ? preSenderUsdc.toString() : undefined,
-      preRecipientUsdc: preRecipientUsdc !== undefined ? preRecipientUsdc.toString() : undefined,
+      preSenderUsdc: preSenderUsdc ?? undefined,
+      preRecipientUsdc: preRecipientUsdc ?? undefined,
       expectedTransferUnits: (unsignedTx.tokenAmountUnits ?? unsignedTx.value).toString(),
       details: 'Transaction broadcast; receipt and balance verification pending.'
     };
@@ -451,35 +495,72 @@ export async function executeAndVerifyTransaction(
     return {
       hash,
       status: 'pending',
-      message: `Transaction broadcasted (${hash}) but confirmation timed out. Transaction broadcast; receipt and balance verification pending.`,
+      message: `Transaction broadcast. Check the receipt before sending again.`,
       checklist: pendingChecklist,
       balanceVerification: pendingBalanceDetails
     };
   }
 
-  if (receipt.status !== 'success') {
-    throw new Error('Transaction reverted on-chain');
+
+export async function pollTransaction(hash:Hex) {
+  const account=getSenderAccount();
+  let row=unsaved.get(hash);
+  if(row){
+    try {
+      await transactions().updateOne({hash},{$setOnInsert:row},{upsert:true});
+      unsaved.delete(hash);
+    } catch(error){report('retry broadcast persistence',error)}
+  } else row=(await transactions().findOne({hash,sender:account.address})) || undefined;
+  if(!row || row.sender!==account.address)return;
+  if(row.status==='reverted')throw new ExecutionError('Transaction reverted on-chain',500,hash);
+  if(row.result)return row.result;
+  try {
+    const result=await verifyReceipt(row);
+    await transactions().updateOne({hash},{$set:{status:'confirmed',result}});
+    return result;
+  } catch(error){
+    if(error instanceof ExecutionError && error.message==='Transaction reverted on-chain'){
+      await transactions().updateOne({hash},{$set:{status:'reverted'}}).catch(e=>report('revert persistence',e));
+      throw error;
+    }
+    report('verification pending',error);
+    return pendingResult(row);
+  }
+}
+
+async function verifyReceipt(row:Tracked):Promise<ExecutionResult> {
+  const {hash,recipient:resolvedAddress}=row;
+  const account={address:row.sender};
+  const unsignedTx={asset:row.asset,to:row.to,data:row.data,value:BigInt(row.value),tokenAmount:row.amount,
+    tokenAmountUnits:BigInt(row.units)};
+  const preSenderEth=BigInt(row.preEth);
+  const preSenderUsdc=row.preUsdc!=null?BigInt(row.preUsdc):undefined;
+  const preRecipientUsdc=row.preRecipient!=null?BigInt(row.preRecipient):undefined;
+  const usdcAddress=row.asset==='USDC'?getSepoliaUsdcAddress():undefined;
+  const receipt=await publicClient.getTransactionReceipt({hash});
+  if (receipt.transactionHash !== hash || !['success', 'reverted'].includes(receipt.status)) {
+    throw new ExecutionError('Receipt could not be matched. Check the original hash before retrying.', 502, hash);
+  }
+  if (receipt.status === 'reverted') {
+    throw new ExecutionError('Transaction reverted on-chain', 500, hash);
   }
 
-  // 2. Receipt confirmed: verify broadcasted fields
-  const broadcastedTx = await publicClient.getTransaction({ hash });
-
-  if (unsignedTx.asset === 'ETH') {
-    if (broadcastedTx.to?.toLowerCase() !== resolvedAddress.toLowerCase()) {
-      throw new Error(`CRITICAL: Broadcasted recipient ${broadcastedTx.to} does not match intended ${resolvedAddress}`);
-    }
-    if (broadcastedTx.value !== unsignedTx.value) {
-      throw new Error(`CRITICAL: Broadcasted amount ${broadcastedTx.value} does not match intended ${unsignedTx.value}`);
-    }
-  } else if (unsignedTx.asset === 'USDC') {
-    if (broadcastedTx.to?.toLowerCase() !== usdcAddress!.toLowerCase()) {
-      throw new Error(`CRITICAL: Broadcasted target contract ${broadcastedTx.to} does not match USDC address ${usdcAddress}`);
-    }
-    if (broadcastedTx.input !== unsignedTx.data) {
-      throw new Error(`CRITICAL: Broadcasted call data does not match intended USDC transfer`);
-    }
+  // Confirm the exact broadcast, including sender, ETH value and token calldata.
+  const broadcastedTx = await publicClient.getTransaction({ hash }).catch(() => {
+    throw new ExecutionError('Receipt confirmed. Transaction details unavailable. Do not resubmit.', 502, hash);
+  });
+  if (broadcastedTx.hash !== hash ||
+      broadcastedTx.from?.toLowerCase() !== account.address.toLowerCase() ||
+      broadcastedTx.to?.toLowerCase() !== unsignedTx.to.toLowerCase() ||
+      broadcastedTx.value !== unsignedTx.value ||
+      broadcastedTx.input !== (unsignedTx.data ?? '0x')) {
+    throw new ExecutionError('Broadcast details differ from the approved transfer. Check the hash.', 502, hash);
   }
 
+  if (row.asset==='USDC' && !matchesTransfer(receipt.logs,row.sender,row.recipient,BigInt(row.units))) {
+    throw new ExecutionError('USDC transfer event unavailable.',502,hash);
+  }
+  // Optional diagnostics at the mined block. These are not the proof of transfer.
   // 3. Post-execution balance queries
   // Fail-safe: RPC failures reading post-balances MUST report as inconclusive, NOT throw as revert
   let postSenderEth: bigint | undefined;
@@ -488,53 +569,25 @@ export async function executeAndVerifyTransaction(
   let postBalanceReadError: string | null = null;
 
   try {
-    postSenderEth = await publicClient.getBalance({ address: account.address });
-    if (typeof postSenderEth !== 'bigint') {
-      throw new Error('Non-integer balance returned from RPC');
-    }
-  } catch (err: any) {
-    postBalanceReadError = `Failed to query post-execution ETH balance: ${err.message}`;
-  }
-
-  if (unsignedTx.asset === 'USDC' && !postBalanceReadError) {
-    try {
-      postSenderUsdc = await publicClient.readContract({
-        address: usdcAddress!,
-        abi: erc20Abi,
-        functionName: 'balanceOf',
-        args: [account.address],
-      });
-      if (typeof postSenderUsdc !== 'bigint') {
-        throw new Error('Non-integer sender USDC balance returned from RPC');
-      }
-    } catch (err: any) {
-      postBalanceReadError = `Failed to query post-execution sender USDC balance: ${err.message}`;
-    }
-
-    if (!postBalanceReadError) {
-      try {
-        postRecipientUsdc = await publicClient.readContract({
-          address: usdcAddress!,
-          abi: erc20Abi,
-          functionName: 'balanceOf',
-          args: [resolvedAddress as `0x${string}`],
-        });
-        if (typeof postRecipientUsdc !== 'bigint') {
-          throw new Error('Non-integer recipient USDC balance returned from RPC');
-        }
-      } catch (err: any) {
-        postBalanceReadError = `Failed to query post-execution recipient USDC balance: ${err.message}`;
-      }
-    }
+    const blockNumber=receipt.blockNumber;
+    if(typeof blockNumber!=='bigint')throw Error('No block');
+    const readToken=(address:Hex)=>usdcAddress ? publicClient.readContract({
+      address:usdcAddress,blockNumber,abi:erc20Abi,functionName:'balanceOf',args:[address]
+    }):undefined;
+    [postSenderEth,postSenderUsdc,postRecipientUsdc]=await Promise.all([
+      publicClient.getBalance({address:account.address,blockNumber}),readToken(account.address),readToken(resolvedAddress)
+    ]);
+  } catch(error) {
+    report('optional block balances',error);
+    postBalanceReadError='Block balance data unavailable';
   }
 
   // 4. Calculate actual gas fees and balance deltas using exact integer arithmetic (bigint)
   const gasUsed = receipt.gasUsed !== undefined && receipt.gasUsed !== null ? BigInt(receipt.gasUsed) : 0n;
-  const effectiveGasPrice = receipt.effectiveGasPrice !== undefined && receipt.effectiveGasPrice !== null
-    ? BigInt(receipt.effectiveGasPrice)
-    : receipt.gasPrice !== undefined && receipt.gasPrice !== null
-      ? BigInt(receipt.gasPrice)
-      : 0n;
+  const effectiveGasPrice = receipt.effectiveGasPrice ?? 0n;
+  if (gasUsed <= 0n || effectiveGasPrice <= 0n) {
+    postBalanceReadError = 'Receipt gas data unavailable';
+  }
   const actualGasFeeWei = gasUsed * effectiveGasPrice;
   const actualGasFeeEth = formatEther(actualGasFeeWei);
 
@@ -577,7 +630,8 @@ export async function executeAndVerifyTransaction(
     const usdcSenderMatched = senderUsdcDelta === expectedTransferUnits;
     const usdcRecipientMatched = recipientUsdcDelta === expectedTransferUnits;
 
-    if (usdcSenderMatched && usdcRecipientMatched) {
+    const gasMatched = senderEthDelta === actualGasFeeWei;
+    if (usdcSenderMatched && usdcRecipientMatched && gasMatched) {
       balanceStatus = 'passed';
       checklistBalanceStatus = 'passed';
       balanceDetails = `Sender USDC decreased by ${expectedTransferUnits.toString()} units and recipient USDC increased by ${expectedTransferUnits.toString()} units. Actual ETH gas fee paid: ${actualGasFeeEth} ETH (${actualGasFeeWei.toString()} wei).`;
@@ -585,6 +639,7 @@ export async function executeAndVerifyTransaction(
       balanceStatus = 'mismatch';
       checklistBalanceStatus = 'failed';
       const mismatchReasons: string[] = [];
+      if (!gasMatched) mismatchReasons.push('Sender ETH decrease differs from the receipt gas fee');
       if (!usdcSenderMatched) {
         mismatchReasons.push(`Sender USDC decrease (${senderUsdcDelta?.toString() ?? 'unknown'} units) != expected (${expectedTransferUnits.toString()} units)`);
       }
@@ -639,8 +694,8 @@ export async function executeAndVerifyTransaction(
     preSenderEth: preSenderEth.toString(),
     postSenderEth: postSenderEth?.toString(),
     senderEthDelta: senderEthDelta?.toString(),
-    actualGasFeeWei: actualGasFeeWei.toString(),
-    actualGasFeeEth,
+    actualGasFeeWei: actualGasFeeWei > 0n ? actualGasFeeWei.toString() : undefined,
+    actualGasFeeEth: actualGasFeeWei > 0n ? actualGasFeeEth : undefined,
     preSenderUsdc: preSenderUsdc?.toString(),
     postSenderUsdc: postSenderUsdc?.toString(),
     senderUsdcDelta: senderUsdcDelta?.toString(),
@@ -654,7 +709,6 @@ export async function executeAndVerifyTransaction(
   return {
     hash,
     status: 'confirmed',
-    receipt,
     message: balanceStatus === 'passed'
       ? 'Transaction successfully executed, confirmed, and verified on-chain.'
       : balanceStatus === 'inconclusive'

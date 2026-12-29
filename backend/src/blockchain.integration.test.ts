@@ -11,7 +11,7 @@ process.env.SEPOLIA_PRIVATE_KEY = dummyTestPrivateKey;
 const dummyTestAccount = privateKeyToAccount(dummyTestPrivateKey);
 
 describe('Blockchain Module (Integration - Requires Live RPC)', {
-  skip: !process.env.RUN_LIVE_RPC_TESTS ? 'Live RPC integration test skipped: set RUN_LIVE_RPC_TESTS=true to enable' : false
+  skip: process.env.RUN_LIVE_RPC_TESTS !== 'true' ? 'Live RPC integration test skipped: set RUN_LIVE_RPC_TESTS=true to enable' : false
 }, () => {
   it('should hit the real Sepolia RPC and report insufficient balance for empty wallet', { timeout: 30000 }, async () => {
     // Dynamically import blockchain AFTER env vars are established

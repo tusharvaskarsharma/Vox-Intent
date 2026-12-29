@@ -15,6 +15,8 @@ export interface TransactionPreview {
   amountRaw?: string;
   amountEth: string;
   estimatedGas: string;
+  gasLimit?: string;
+  maxFeePerGas?: string;
   gasCostEth?: string;
   totalCostEth: string;
   simulationStatus: 'success' | 'failed' | string;
@@ -86,20 +88,21 @@ export function detectMismatches(
 
   const comparisons: FieldComparison[] = [];
   const discrepancies: string[] = [];
-  const textLower = originalText.toLowerCase();
+  const transfer = originalText.trim().match(/^(?:(?:please|can you|could you)\s+)?(?:send|transfer|pay)\s+(\d+(?:\.\d+)?)\s+(eth|ether|usdc)\s+to\s+(.+?)\.?$/i);
 
   // 1. Action Check
   let voiceAction = 'Unknown';
-  if (/check|show|view|what('?s| is)?|balance/i.test(originalText)) {
+  if (transfer) {
+    voiceAction = 'send';
+  } else if (/\b(?:check|show|view|what(?:'s| is)?|balance)\b/i.test(originalText)) {
     voiceAction = 'balance';
-  } else if (/send|transfer|pay/i.test(originalText)) {
+  } else if (/\b(?:send|transfer|pay)\b/i.test(originalText)) {
     voiceAction = 'send';
   }
 
   const isActionMatch =
     (intent.action === 'balance' && voiceAction === 'balance') ||
-    ((intent.action === 'send_eth' || intent.action === 'send_usdc') && voiceAction === 'send') ||
-    voiceAction === 'Unknown';
+    ((intent.action === 'send_eth' || intent.action === 'send_usdc') && voiceAction === 'send');
 
   comparisons.push({
     field: 'Action',
@@ -120,7 +123,7 @@ export function detectMismatches(
     const mentionsEth = /\beth\b|\bether\b/i.test(originalText);
     const executedAsset = preview?.asset || (intent.action === 'send_usdc' ? 'USDC' : 'ETH');
 
-    let isAssetMatch = true;
+    let isAssetMatch = mentionsUsdc || mentionsEth;
     let voiceAsset = 'Not specified';
     if (mentionsUsdc && !mentionsEth) {
       voiceAsset = 'USDC';
@@ -152,7 +155,7 @@ export function detectMismatches(
 
     // 3. Amount Check
     const executedAmount = intent.amount || preview?.amount || '';
-    const hasExplicitAmountInText = executedAmount.length > 0 && originalText.includes(executedAmount);
+    const hasExplicitAmountInText = executedAmount.length > 0 && transfer?.[1] === executedAmount;
 
     comparisons.push({
       field: 'Amount',
@@ -170,7 +173,7 @@ export function detectMismatches(
     // 4. Recipient Contact & Resolved Address Check
     const executedContact = intent.recipient || '';
     const resolvedAddress = preview?.recipient || 'Unresolved';
-    const hasContactInText = executedContact.length > 0 && textLower.includes(executedContact.toLowerCase());
+    const hasContactInText = executedContact.length > 0 && transfer?.[3].trim().toLowerCase() === executedContact.toLowerCase();
 
     comparisons.push({
       field: 'Recipient Contact',
@@ -210,6 +213,10 @@ export function isConfirmationAllowed(
   if (isStale) return false;
   if (!intent || intent.action === 'balance') return false;
   if (!preview || preview.simulationStatus !== 'success') return false;
+  if (preview.network !== 'sepolia' || !/^0x[a-f0-9]{40}$/i.test(preview.recipient) ||
+      !intent.recipient || !intent.amount || intent.amount !== preview.amount ||
+      preview.asset !== (intent.action === 'send_eth' ? 'ETH' : 'USDC') ||
+      (intent.action === 'send_eth' && preview.amountEth !== intent.amount)) return false;
   if (!risk || risk.verdict !== 'PASS') return false;
   if (!approvalToken || typeof approvalToken !== 'string' || approvalToken.trim().length === 0) return false;
   return true;

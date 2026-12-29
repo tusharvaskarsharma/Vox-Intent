@@ -1,5 +1,5 @@
 export type Action = 'balance' | 'send_eth' | 'send_usdc';
-import { isAddress } from 'viem';
+import { isAddress, zeroAddress } from 'viem';
 import { getContactsCollection } from './db';
 
 export interface BaseIntent {
@@ -44,7 +44,7 @@ export async function validateIntent(payload: any): Promise<{ valid: true; inten
     return { valid: false, error: 'Invalid or missing action' };
   }
 
-  if (typeof confidence !== 'number' || confidence < 0 || confidence > 1) {
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
     return { valid: false, error: 'Confidence must be a number between 0 and 1' };
   }
 
@@ -103,22 +103,27 @@ export async function validateIntent(payload: any): Promise<{ valid: true; inten
 
     const contacts = getContactsCollection();
     const normalizedName = recipient.trim();
+    if (normalizedName.length > 128 || /^0x[a-f0-9]{40}$/i.test(normalizedName) || normalizedName.includes('\0')) {
+      return { valid: false, error: 'Invalid recipient' };
+    }
     const escapedName = escapeRegex(normalizedName);
     
     // Case insensitive lookup using escaped regex
-    const contact = await contacts.findOne({ name: { $regex: new RegExp(`^${escapedName}$`, 'i') } });
+    const matches = await contacts.find({ name: { $regex: new RegExp(`^${escapedName}$`, 'i') } }).limit(2).toArray();
+    if (matches.length > 1) return { valid: false, error: 'Ambiguous recipient. Use a unique contact name.' };
+    const [contact] = matches;
 
     if (!contact || !contact.walletAddress) {
       return { valid: false, error: 'Unknown recipient' };
     }
 
-    if (!isAddress(contact.walletAddress)) {
+    if (!isAddress(contact.walletAddress) || contact.walletAddress === zeroAddress) {
       return { valid: false, error: 'Recipient address is not a valid Ethereum address' };
     }
 
     return {
       valid: true,
-      intent: { action, confidence, amount: validAmountStr, recipient } as (SendEthIntent | SendUsdcIntent),
+      intent: { action, confidence, amount: validAmountStr, recipient: normalizedName } as (SendEthIntent | SendUsdcIntent),
       resolvedAddress: contact.walletAddress
     };
   }

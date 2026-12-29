@@ -52,7 +52,7 @@ export function evaluateRisk(
     else if (newVerdict === 'WARN' && verdict !== 'BLOCK') verdict = 'WARN';
   };
 
-  if (intent.confidence < config.confidenceThreshold) {
+  if (!Number.isFinite(intent.confidence) || intent.confidence < config.confidenceThreshold) {
     escalate('BLOCK', 'Confidence is below configurable threshold');
   }
 
@@ -114,7 +114,10 @@ export function evaluateRisk(
       }
     }
 
-    if (!preview || preview.simulationStatus === 'failed') {
+    if (preview && (preview.network !== 'sepolia' || !/^[1-9]\d*$/.test(preview.estimatedGas))) {
+      escalate('BLOCK', 'Invalid network or gas estimate');
+    }
+    if (!preview || preview.simulationStatus !== 'success') {
       escalate('BLOCK', 'Simulation failed');
     }
 
@@ -143,7 +146,9 @@ export function evaluateRisk(
         }
       }
 
-      // Check USDC balance if provided (never compare USDC directly against ETH)
+      if (intent.action === 'send_usdc' && walletBalanceUsdc === undefined) {
+        escalate('BLOCK', 'USDC balance unavailable');
+      }
       if (intent.action === 'send_usdc' && walletBalanceUsdc !== undefined) {
         try {
           const usdcBalanceUnits = parseUnits(walletBalanceUsdc, 6);

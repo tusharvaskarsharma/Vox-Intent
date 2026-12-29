@@ -1,3 +1,4 @@
+import { assertSafeDriver } from './deployment';
 import { MongoClient, Collection } from 'mongodb';
 
 export interface Contact {
@@ -10,6 +11,7 @@ let client: MongoClient | null = null;
 let contactsCollection: Collection<Contact> | null = null;
 
 export async function connectDB(uri: string) {
+  assertSafeDriver(uri,require('mongodb/package.json').version);
   if (client) return;
   client = new MongoClient(uri);
   await client.connect();
@@ -28,4 +30,9 @@ export async function closeDB() {
 export function getContactsCollection(): Collection<Contact> {
   if (!contactsCollection) throw new Error('Database not connected');
   return contactsCollection;
+}
+
+export function database() {
+  if(!client || !contactsCollection) throw new Error('Database not connected');
+  return client.db('voxintent');
 }

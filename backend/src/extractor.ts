@@ -1,3 +1,5 @@
+import { report } from './access';
+import { CONFIDENCE_THRESHOLD } from './intent';
 import { Type, Schema } from '@google/genai';
 import { generateContentWithSchema } from './llm';
 import { parseFallbackIntent, FallbackIntent } from './fallback';
@@ -37,17 +39,28 @@ export const deps = {
     timeoutMs: 10000
 };
 
-export async function extractIntent(
+export async function extractIntent(text:string):Promise<ExtractedIntent> {
+    try {
+        return parseFallbackIntent(text) as ExtractedIntent;
+    } catch {
+        report('parser fallback to Gemini');
+        return extractWithModel(text);
+    }
+}
+
+export async function extractWithModel(
     text: string
 ): Promise<ExtractedIntent> {
-    const prompt = `You are an intent extraction engine for an Ethereum wallet on Sepolia. Convert the following natural language request into a strict intent schema. Supported actions are 'balance', 'send_eth', and 'send_usdc'. Omit unsupported actions or give them a confidence of 0.\n\nRequest: "${text}"`;
+    const prompt = `You are an intent extraction engine for an Ethereum wallet on Sepolia. Convert the following natural language request into a strict intent schema. Supported actions are 'balance', 'send_eth', and 'send_usdc'. Omit unsupported actions or give them a confidence of 0.\n\nRequest: ${JSON.stringify(text)}`;
 
     let geminiSuccess = false;
     let geminiResult: ExtractedIntent | null = null;
 
+    const controller = new AbortController();
     let timeoutHandle: NodeJS.Timeout | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutHandle = setTimeout(() => {
+            controller.abort();
             reject(new Error('Gemini API call timed out'));
         }, deps.timeoutMs);
         if (timeoutHandle.unref) timeoutHandle.unref();
@@ -55,7 +68,7 @@ export async function extractIntent(
 
     try {
         const responseText = await Promise.race([
-            deps.generateFn(prompt, intentSchema),
+            deps.generateFn(prompt, intentSchema, controller.signal),
             timeoutPromise
         ]);
 
@@ -99,7 +112,8 @@ export async function extractIntent(
                 }
             }
         }
-    } catch {
+    } catch (error) {
+        report('Gemini request failed',error);
         geminiSuccess = false;
     } finally {
         if (timeoutHandle) {
@@ -108,10 +122,20 @@ export async function extractIntent(
     }
 
     if (geminiSuccess && geminiResult) {
+        // A model can veto a request, but cannot supply or alter transfer details.
+        if (geminiResult.action !== 'balance' && geminiResult.confidence >= CONFIDENCE_THRESHOLD) {
+            const normalized = text.trim().replace(/^(?:please|can you|could you)\s+/i,'').replace(/^pay\s+/i,'send ');
+            const spoken = parseFallbackIntent(normalized);
+            if (spoken.action !== geminiResult.action || spoken.amount !== geminiResult.amount ||
+                spoken.recipient?.toLowerCase() !== geminiResult.recipient.toLowerCase()) {
+                throw new Error('Transfer details differ from your request. Repeat the amount, asset and contact.');
+            }
+        }
         return geminiResult;
     }
 
     // Gemini extraction failed, timed out, returned unusable/incomplete/malformed output, or was unavailable.
     // Invoke the deterministic regex fallback parser.
+    report('Gemini result unusable, falling back to strict parser');
     return parseFallbackIntent(text) as ExtractedIntent;
 }

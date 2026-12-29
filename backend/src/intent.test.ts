@@ -27,6 +27,19 @@ describe('VoiceIntent Validation', () => {
     }
   });
 
+  it('rejects non-finite confidence and ambiguous or zero-address contacts', async () => {
+    const collection = getContactsCollection();
+    await collection.insertMany([
+      { name: 'Jess', walletAddress: '0x' + '1'.repeat(40) },
+      { name: 'jess', walletAddress: '0x' + '2'.repeat(40) },
+      { name: 'Zero', walletAddress: '0x' + '0'.repeat(40) }
+    ]);
+    assert.equal((await validateIntent({ action: 'balance', confidence: NaN })).valid, false);
+    for (const recipient of ['Jess', 'Zero']) {
+      assert.equal((await validateIntent({ action: 'send_eth', recipient, amount: '1', confidence: 1 })).valid, false);
+    }
+  });
+
   it('should validate a valid balance intent', async () => {
     const payload = { action: 'balance', confidence: 0.95 };
     const result = await validateIntent(payload);

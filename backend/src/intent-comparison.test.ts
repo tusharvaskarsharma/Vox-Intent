@@ -54,6 +54,12 @@ describe('Intent Comparison & Confirmation Guard', () => {
       assert.strictEqual(recipientComp?.isMatch, true);
     });
 
+    it('compares the entire amount and contact instead of matching substrings', () => {
+      const result = detectMismatches('Send 10.05 ETH to Rahulson', validIntent, validPreview);
+      assert.strictEqual(result.comparisons.find(c => c.field === 'Amount')?.isMatch, false);
+      assert.strictEqual(result.comparisons.find(c => c.field === 'Recipient Contact')?.isMatch, false);
+    });
+
     it('should detect asset mismatch when voice requested USDC but intent was ETH', () => {
       const res = detectMismatches('Send 50 USDC to Rahul', validIntent, validPreview);
       assert.strictEqual(res.hasMismatch, true);
@@ -83,6 +89,12 @@ describe('Intent Comparison & Confirmation Guard', () => {
     it('should permit confirmation when all security constraints are met', () => {
       const allowed = isConfirmationAllowed(validIntent, validPreview, passRisk, 'token-uuid-1234', false);
       assert.strictEqual(allowed, true);
+    });
+
+    it('blocks inconsistent preview fields even on PASS', () => {
+      for (const change of [{ asset: 'USDC' as const }, { amount: '1' }, { network: 'other' }, { recipient: '' }]) {
+        assert.equal(isConfirmationAllowed(validIntent, { ...validPreview, ...change }, passRisk, 'token', false), false);
+      }
     });
 
     it('should block confirmation when preview is marked as stale', () => {

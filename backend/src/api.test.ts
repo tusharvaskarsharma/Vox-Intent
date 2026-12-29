@@ -1,4 +1,4 @@
-import './test-setup';
+import { submitAndPoll, apiHeaders, sessionId } from './test-setup';
 import { describe, it, before, after, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
 import { app, approvalTokens } from './index';
@@ -35,10 +35,30 @@ describe('API Execution Endpoint', () => {
     }
   });
 
+  it('requires operator access on both wallet routes even without an Origin header', async () => {
+    for (const route of ['process', 'execute']) {
+      for (const auth of ['', 'Bearer incorrect']) {
+        const res = await fetch(baseUrl + '/api/' + route, {
+          method: 'POST', headers: { ...apiHeaders, Authorization: auth }, body: '{}'
+        });
+        assert.equal(res.status, 401);
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+      }
+    }
+  });
+
+  it('returns safe JSON for malformed and oversized requests', async () => {
+    for (const body of ['{broken', 'x'.repeat(11000)]) {
+      const res = await fetch(baseUrl + '/api/process', { method: 'POST', headers: apiHeaders, body });
+      assert.equal(res.status, body.length > 10000 ? 413 : 400);
+      assert.deepEqual(Object.keys(await res.json()), ['error']);
+    }
+  });
+
   it('should fail execution if confirmation field is entirely missing', async () => {
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 }
         // confirmed field intentionally omitted
@@ -53,7 +73,7 @@ describe('API Execution Endpoint', () => {
   it('should fail execution if confirmation field is false (unconfirmed)', async () => {
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: false
@@ -96,12 +116,41 @@ describe('API Process Endpoint - Natural Language', () => {
     }
   });
 
+  it('rejects pasted secrets before calling the model', async () => {
+    let calls = 0;
+    deps.generateFn = async () => { calls++; return null; };
+    for (const text of ['0x' + 'a'.repeat(64), 'Send ' + apiHeaders.Authorization.slice(7)]) {
+      const res = await fetch(baseUrl + '/api/process', {
+        method: 'POST', headers: apiHeaders, body: JSON.stringify({ text })
+      });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error, 'Remove private credentials from the request.');
+    }
+    assert.equal(calls, 0);
+  });
+
+  it('keeps RPC credentials out of failure responses and issues no approval', async (t) => {
+    const secret = 'private-provider-url';
+    deps.generateFn = async () => null;
+    t.mock.method(publicClient, 'getChainId', async () => 11155111);
+    t.mock.method(publicClient, 'getBalance', async () => parseEther('10'));
+    t.mock.method(publicClient, 'estimateGas', async () => { throw new Error(secret); });
+    t.mock.method(publicClient, 'getGasPrice', async () => 1n);
+    const res = await fetch(baseUrl + '/api/process', {
+      method: 'POST', headers: apiHeaders, body: JSON.stringify({ text: 'Send 1 ETH to Rahul' })
+    });
+    const data = await res.json();
+    assert.equal(data.risk.verdict, 'BLOCK');
+    assert.equal(data.approvalToken, undefined);
+    assert.equal(JSON.stringify(data).includes(secret), false);
+  });
+
   it('should process natural language send intent through the pipeline', async () => {
     const { publicClient } = require('./blockchain');
     const { parseEther } = require('viem');
     mock.method(publicClient, 'getBalance', async () => parseEther('10'));
     mock.method(publicClient, 'estimateGas', async () => 21000n);
-    mock.method(publicClient, 'getGasPrice', async () => 0n);
+    mock.method(publicClient, 'getGasPrice', async () => 1n);
     mock.method(publicClient, 'getChainId', async () => 11155111);
 
     // Mock the LLM to deterministically return a SendIntent
@@ -114,7 +163,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'Send 0.0001 ETH to Rahul'
       })
@@ -137,6 +186,7 @@ describe('API Process Endpoint - Natural Language', () => {
     const { publicClient, getSenderAccount } = require('./blockchain');
     const { parseEther } = require('viem');
     mock.method(publicClient, 'getBalance', async () => parseEther('5.25'));
+    mock.method(publicClient, 'getChainId', async () => 11155111);
 
     deps.generateFn = async () => JSON.stringify({
       action: 'balance',
@@ -145,7 +195,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'What is my Sepolia balance?'
       })
@@ -175,7 +225,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'Do something weird with my ETH'
       })
@@ -189,7 +239,7 @@ describe('API Process Endpoint - Natural Language', () => {
   it('should reject empty or missing text', async () => {
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({ text: '   ' })
     });
     assert.strictEqual(res.status, 400);
@@ -200,7 +250,7 @@ describe('API Process Endpoint - Natural Language', () => {
   it('should reject oversized text', async () => {
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({ text: 'a'.repeat(501) })
     });
     assert.strictEqual(res.status, 400);
@@ -211,7 +261,7 @@ describe('API Process Endpoint - Natural Language', () => {
   it('should reject unexpected fields in process payload', async () => {
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({ text: 'Send 0.1 ETH to Rahul', maliciousField: true })
     });
     assert.strictEqual(res.status, 400);
@@ -224,7 +274,7 @@ describe('API Process Endpoint - Natural Language', () => {
     const { parseEther } = require('viem');
     mock.method(publicClient, 'getBalance', async () => parseEther('10'));
     mock.method(publicClient, 'estimateGas', async () => 21000n);
-    mock.method(publicClient, 'getGasPrice', async () => 0n);
+    mock.method(publicClient, 'getGasPrice', async () => 1n);
     mock.method(publicClient, 'getChainId', async () => 11155111);
 
     // Simulate Gemini API offline / throwing error
@@ -234,7 +284,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'Send 0.0001 ETH to Rahul'
       })
@@ -260,6 +310,7 @@ describe('API Process Endpoint - Natural Language', () => {
     mock.method(publicClient, 'estimateGas', async () => 65000n);
     mock.method(publicClient, 'getGasPrice', async () => 1000000000n);
     mock.method(publicClient, 'getChainId', async () => 11155111);
+    mock.method(publicClient, 'call', async () => ({ data: '0x' + '1'.padStart(64, '0') }));
     mock.method(publicClient, 'readContract', async ({ functionName }: any) => {
       if (functionName === 'decimals') return 6;
       if (functionName === 'balanceOf') return parseUnits('100', 6);
@@ -277,7 +328,7 @@ describe('API Process Endpoint - Natural Language', () => {
     try {
       const res = await fetch(`${baseUrl}/api/process`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders,
         body: JSON.stringify({
           text: 'Send 25.5 USDC to Rahul'
         })
@@ -302,6 +353,7 @@ describe('API Process Endpoint - Natural Language', () => {
     const { publicClient, getSenderAccount } = require('./blockchain');
     const { parseEther } = require('viem');
     mock.method(publicClient, 'getBalance', async () => parseEther('2.5'));
+    mock.method(publicClient, 'getChainId', async () => 11155111);
 
     deps.generateFn = async () => {
       throw new Error('Gemini API unavailable');
@@ -309,7 +361,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'Check my balance'
       })
@@ -333,7 +385,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'Send 1 ETH to Stranger'
       })
@@ -352,7 +404,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'Send 0.01 ETH to 0x1D9f6830b29773733411736db3883cBA9a5f93AC'
       })
@@ -371,7 +423,7 @@ describe('API Process Endpoint - Natural Language', () => {
 
     const res = await fetch(`${baseUrl}/api/process`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         text: 'Swap 10 ETH for DAI'
       })
@@ -400,6 +452,18 @@ describe('CORS Restrictions', () => {
     server.close();
   });
 
+  it('permits authenticated JSON preflight from the configured frontend', async () => {
+    const origin = process.env.FRONTEND_URL || 'http://localhost:5173';
+    const res = await fetch(baseUrl + '/api/process', {
+      method: 'OPTIONS',
+      headers: { Origin: origin, 'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization,content-type' }
+    });
+    assert.equal(res.status, 204);
+    assert.equal(res.headers.get('access-control-allow-origin'), origin);
+    assert.match(res.headers.get('access-control-allow-headers') || '', /authorization/i);
+  });
+
   it('should allow requests from the configured FRONTEND_URL', async () => {
     const res = await fetch(`${baseUrl}/health`, {
       method: 'GET',
@@ -413,7 +477,7 @@ describe('CORS Restrictions', () => {
       method: 'GET',
       headers: { 'Origin': 'http://evil.com' }
     });
-    assert.strictEqual(res.status, 500);
+    assert.strictEqual(res.status, 403);
     const text = await res.text();
     assert.ok(text.includes('Not allowed by CORS'));
   });
@@ -449,7 +513,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should fail if approval token is missing', async () => {
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true
@@ -463,7 +527,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should fail if approval token is invalid or reused', async () => {
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -477,6 +541,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
   it('should fail if approval token is expired', async () => {
     approvalTokens.set('223e4567-e89b-42d3-a456-426614174000', {
+      sessionId,
       recipient: '0x1D9f6830b29773733411736db3883cBA9a5f93AC',
       amount: '0.1',
       network: 'sepolia',
@@ -486,7 +551,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -501,6 +566,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
   it('should fail if approval token mismatched details', async () => {
     approvalTokens.set('323e4567-e89b-42d3-a456-426614174000', {
+      sessionId,
       recipient: '0x1D9f6830b29773733411736db3883cBA9a5f93AC',
       amount: '0.2',
       network: 'sepolia',
@@ -510,7 +576,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -525,6 +591,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
   it('should block execution if recipient is unknown', async () => {
     approvalTokens.set('423e4567-e89b-42d3-a456-426614174000', {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -534,7 +601,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Hacker', confidence: 0.95 },
         confirmed: true,
@@ -549,7 +616,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should reject unexpected fields in execute payload', async () => {
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -565,7 +632,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should reject malformed approval tokens', async () => {
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -580,6 +647,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should explicitly deny execution for WARN verdicts', async () => {
     const token = '523e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '6',
       network: 'sepolia',
@@ -592,11 +660,11 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     mock.method(publicClient, 'getChainId', async () => 11155111);
     mock.method(publicClient, 'getBalance', async () => parseEther('10'));
     mock.method(publicClient, 'estimateGas', async () => 21000n);
-    mock.method(publicClient, 'getGasPrice', async () => 0n);
+    mock.method(publicClient, 'getGasPrice', async () => 1n);
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '6', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -613,6 +681,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should prevent concurrent execution race conditions for the same token', async () => {
     const token = '623e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -627,16 +696,17 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     mock.method(publicClient, 'estimateGas', async () => 21000n);
     mock.method(publicClient, 'getGasPrice', async () => 1000000000n);
     mock.method(publicClient, 'getChainId', async () => 11155111);
-    mock.method(walletClient, 'sendTransaction', async () => '0xmockhash-concurrent');
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({ status: 'success' }));
-    mock.method(publicClient, 'getTransaction', async () => ({
+    mock.method(walletClient, 'sendTransaction', async () => ('0x' + '1'.padStart(64,'0')));
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash, status: 'success' }));
+    mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+      hash, from: getSenderAccount().address, input: '0x',
       to: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       value: parseEther('0.1')
     }));
 
     const makeReq = () => fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -657,6 +727,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should allow execution when gas price fluctuates within approved maxCostEth', async () => {
     const token = '723e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -671,16 +742,17 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     mock.method(publicClient, 'estimateGas', async () => 21000n); // gas estimate unchanged
     mock.method(publicClient, 'getGasPrice', async () => 2000000000n); // gas price fluctuates up to 2 gwei
     mock.method(publicClient, 'getChainId', async () => 11155111);
-    mock.method(walletClient, 'sendTransaction', async () => '0xmockhash123');
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({ status: 'success' }));
-    mock.method(publicClient, 'getTransaction', async () => ({
+    const broadcast = mock.method(walletClient, 'sendTransaction', async () => ('0x' + '2'.padStart(64,'0')));
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash, status: 'success' }));
+    mock.method(publicClient, 'getTransaction', async ({ hash }: any) => ({
+      hash, from: getSenderAccount().address, input: '0x',
       to: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       value: parseEther('0.1')
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -691,13 +763,19 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     const data = await res.json();
     assert.strictEqual(res.status, 200);
     assert.strictEqual(data.success, true);
-    assert.strictEqual(data.hash, '0xmockhash123');
+    assert.strictEqual(data.hash, ('0x' + '2'.padStart(64,'0')));
+    assert.equal(broadcast.mock.callCount(), 1);
+    const [signed] = broadcast.mock.calls[0].arguments;
+    assert.equal(signed.gas, 21000n);
+    assert.equal(signed.maxFeePerGas, 2000000000n);
+    assert.equal(signed.value + signed.gas * signed.maxFeePerGas <= parseEther('0.2'), true);
     mock.restoreAll();
   });
 
   it('should reject execution if gas estimate increases beyond approved limit', async () => {
     const token = '823e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -715,7 +793,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -732,6 +810,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should reject execution if RPC reports non-Sepolia chain ID', async () => {
     const token = '923e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -745,7 +824,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -762,6 +841,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should reject execution of a balance query', async () => {
     const token = 'a23e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0',
       network: 'sepolia',
@@ -771,7 +851,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'balance', confidence: 0.95 },
         confirmed: true,
@@ -786,6 +866,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should reject execution with non-string/float amount or unsupported actions', async () => {
     const token = 'b23e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -796,7 +877,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     // Test float/number amount
     const resFloat = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: 0.1, recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -810,6 +891,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     // Test unsupported action
     const token2 = 'c23e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token2, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -818,7 +900,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     });
     const resAction = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'swap', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -836,6 +918,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     const token = 'd23e4567-e89b-42d3-a456-426614174000';
     const sender = getSenderAccount().address.toLowerCase();
     approvalTokens.set(token, {
+      sessionId,
       asset: 'USDC',
       contractAddress: CIRCLE_SEPOLIA_USDC_ADDRESS,
       sender,
@@ -850,7 +933,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_usdc', amount: '30', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -866,6 +949,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     const token = 'e23e4567-e89b-42d3-a456-426614174000';
     const sender = getSenderAccount().address.toLowerCase();
     approvalTokens.set(token, {
+      sessionId,
       asset: 'USDC',
       contractAddress: '0x0000000000000000000000000000000000000001', // Fake contract address!
       sender,
@@ -880,7 +964,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_usdc', amount: '25', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -896,6 +980,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     const token = 'f23e4567-e89b-42d3-a456-426614174000';
     const sender = getSenderAccount().address.toLowerCase();
     approvalTokens.set(token, {
+      sessionId,
       asset: 'USDC',
       contractAddress: CIRCLE_SEPOLIA_USDC_ADDRESS,
       sender,
@@ -910,6 +995,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     mock.method(publicClient, 'getChainId', async () => 11155111);
     mock.method(publicClient, 'getBalance', async () => parseEther('1'));
+    mock.method(publicClient, 'call', async () => ({ data: '0x' + '1'.padStart(64, '0') }));
     mock.method(publicClient, 'readContract', async ({ functionName }: any) => {
       if (functionName === 'decimals') return 6;
       if (functionName === 'balanceOf') return parseUnits('100', 6);
@@ -920,7 +1006,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_usdc', amount: '25', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -936,6 +1022,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     const token = '123e4567-e89b-42d3-a456-426614174001';
     const sender = getSenderAccount().address.toLowerCase();
     approvalTokens.set(token, {
+      sessionId,
       asset: 'USDC',
       contractAddress: CIRCLE_SEPOLIA_USDC_ADDRESS,
       sender,
@@ -950,6 +1037,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     mock.method(publicClient, 'getChainId', async () => 11155111);
     mock.method(publicClient, 'getBalance', async () => parseEther('1'));
+    mock.method(publicClient, 'call', async () => ({ data: '0x' + '1'.padStart(64, '0') }));
     mock.method(publicClient, 'readContract', async ({ functionName }: any) => {
       if (functionName === 'decimals') return 6;
       if (functionName === 'balanceOf') return parseUnits('40', 6); // 40 USDC; 25 > 0.5 * 40 = 20 (WARN)
@@ -960,7 +1048,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_usdc', amount: '25', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -976,6 +1064,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     const token = '123e4567-e89b-42d3-a456-426614174002';
     const sender = getSenderAccount().address.toLowerCase();
     approvalTokens.set(token, {
+      sessionId,
       asset: 'USDC',
       contractAddress: CIRCLE_SEPOLIA_USDC_ADDRESS,
       sender,
@@ -990,6 +1079,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     mock.method(publicClient, 'getChainId', async () => 11155111);
     mock.method(publicClient, 'getBalance', async () => parseEther('1'));
+    mock.method(publicClient, 'call', async () => ({ data: '0x' + '1'.padStart(64, '0') }));
     mock.method(publicClient, 'readContract', async ({ functionName }: any) => {
       if (functionName === 'decimals') return 6;
       if (functionName === 'balanceOf') return parseUnits('100', 6);
@@ -1002,7 +1092,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
 
     const res = await fetch(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_usdc', amount: '25', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -1034,6 +1124,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should return pending status with hash when waitForTransactionReceipt times out after broadcast', async () => {
     const token = 'b23e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -1048,16 +1139,16 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     mock.method(publicClient, 'estimateGas', async () => 21000n);
     mock.method(publicClient, 'getGasPrice', async () => 1000000000n);
     mock.method(publicClient, 'getChainId', async () => 11155111);
-    mock.method(walletClient, 'sendTransaction', async () => '0xbroadcasttimedouthash123');
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => {
+    mock.method(walletClient, 'sendTransaction', async () => ('0x' + '3'.padStart(64,'0')));
+    mock.method(publicClient, 'getTransactionReceipt', async () => {
       const err = new Error('Timed out waiting for transaction receipt');
       err.name = 'WaitForTransactionReceiptTimeoutError';
       throw err;
     });
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,
@@ -1069,8 +1160,8 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     assert.strictEqual(res.status, 200);
     assert.strictEqual(data.pending, true);
     assert.strictEqual(data.success, false);
-    assert.strictEqual(data.hash, '0xbroadcasttimedouthash123');
-    assert.ok(data.message.includes('confirmation timed out'));
+    assert.strictEqual(data.hash, ('0x' + '3'.padStart(64,'0')));
+    assert.ok(data.message.includes('Transaction broadcast'));
     assert.strictEqual(data.error, undefined);
     mock.restoreAll();
   });
@@ -1078,6 +1169,7 @@ describe('API Execute Endpoint - Approval Tokens', () => {
   it('should report failure when transaction actually reverts on-chain', async () => {
     const token = 'c23e4567-e89b-42d3-a456-426614174000';
     approvalTokens.set(token, {
+      sessionId,
       recipient: '0x1d9f6830b29773733411736db3883cba9a5f93ac',
       amount: '0.1',
       network: 'sepolia',
@@ -1092,14 +1184,14 @@ describe('API Execute Endpoint - Approval Tokens', () => {
     mock.method(publicClient, 'estimateGas', async () => 21000n);
     mock.method(publicClient, 'getGasPrice', async () => 1000000000n);
     mock.method(publicClient, 'getChainId', async () => 11155111);
-    mock.method(walletClient, 'sendTransaction', async () => '0xrevertedhash123');
-    mock.method(publicClient, 'waitForTransactionReceipt', async () => ({
+    mock.method(walletClient, 'sendTransaction', async () => ('0x' + '4'.padStart(64,'0')));
+    mock.method(publicClient, 'getTransactionReceipt', async ({ hash }: any) => ({ transactionHash: hash,
       status: 'reverted'
     }));
 
-    const res = await fetch(`${baseUrl}/api/execute`, {
+    const res = await submitAndPoll(`${baseUrl}/api/execute`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders,
       body: JSON.stringify({
         intent: { action: 'send_eth', amount: '0.1', recipient: 'Rahul', confidence: 0.95 },
         confirmed: true,

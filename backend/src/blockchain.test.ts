@@ -3,6 +3,8 @@ import { describe, it, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import {
   constructUnsignedTransaction,
+  executeAndVerifyTransaction,
+  walletClient,
   getSenderAccount,
   publicClient,
   simulateAndPreviewTransaction,
@@ -19,6 +21,19 @@ describe('Blockchain Module (Local Validation)', () => {
 
   afterEach(() => {
     mock.restoreAll();
+  });
+
+  it('rechecks time, cost and balance policy at the last step before signing', async () => {
+    const recipient = '0x1234567890123456789012345678901234567890';
+    const tx = { asset: 'ETH', to: recipient, recipient, from: getSenderAccount().address,
+      chainId: 11155111, value: parseEther('1') } as const;
+    const limits = { gas: 21000n, gasPrice: 1n, maxCostWei: tx.value + 21000n, expiresAt: Date.now() + 10000 };
+    const send = mock.method(walletClient, 'sendTransaction', async () => { throw new Error('unexpected send'); });
+    mock.method(publicClient, 'getBalance', async () => parseEther('1.5'));
+    await assert.rejects(executeAndVerifyTransaction(tx, { ...limits, expiresAt: Date.now() }), /Expired/);
+    await assert.rejects(executeAndVerifyTransaction(tx, { ...limits, gasPrice: 2n }), /approved limits/);
+    await assert.rejects(executeAndVerifyTransaction(tx, limits), /balance changed/);
+    assert.equal(send.mock.callCount(), 0);
   });
 
   it('should generate an account from private key', () => {
@@ -76,6 +91,27 @@ describe('Blockchain Module (Local Validation)', () => {
 describe('Simulation Module (Local Validation)', () => {
   afterEach(() => {
     mock.restoreAll();
+  });
+
+  it('blocks a false ERC-20 transfer result even when gas estimation would succeed', async () => {
+    mock.method(publicClient, 'call', async () => ({ data: '0x' + '0'.repeat(64) }));
+    mock.method(publicClient, 'estimateGas', async () => 65000n);
+    mock.method(publicClient, 'getGasPrice', async () => 1000000000n);
+    const result = await simulateAndPreviewTransaction({
+      asset: 'USDC', from: getSenderAccount().address, to: CIRCLE_SEPOLIA_USDC_ADDRESS,
+      value: 0n, data: '0xa9059cbb', chainId: 11155111
+    });
+    assert.equal(result.simulationStatus, 'failed');
+    assert.equal(result.totalCostEth, 'unknown');
+  });
+
+  it('blocks a zero gas price', async () => {
+    mock.method(publicClient, 'estimateGas', async () => 21000n);
+    mock.method(publicClient, 'getGasPrice', async () => 0n);
+    const result = await simulateAndPreviewTransaction({
+      from: getSenderAccount().address, to: CIRCLE_SEPOLIA_USDC_ADDRESS, value: 1n, chainId: 11155111
+    });
+    assert.equal(result.simulationStatus, 'failed');
   });
 
   it('should successfully simulate and preview transaction', async () => {
@@ -265,6 +301,7 @@ describe('USDC Contract Configuration and ERC-20 Validation', () => {
     mock.method(publicClient, 'estimateGas', async () => 65000n);
     mock.method(publicClient, 'getGasPrice', async () => parseEther('0.000000002')); // 2 gwei
 
+    mock.method(publicClient, 'call', async () => ({ data: '0x' + '1'.padStart(64, '0') }));
     const usdcTx = {
       asset: 'USDC' as const,
       contractAddress: CIRCLE_SEPOLIA_USDC_ADDRESS as `0x${string}`,
@@ -286,6 +323,6 @@ describe('USDC Contract Configuration and ERC-20 Validation', () => {
     assert.strictEqual(preview.amountEth, '0');
     assert.strictEqual(preview.estimatedGas, '65000');
     assert.strictEqual(preview.gasCostEth, '0.00013');
-    assert.strictEqual(preview.totalCostEth, '0.00013');
+    assert.strictEqual(preview.totalCostEth, '0.0001716');
   });
 });
