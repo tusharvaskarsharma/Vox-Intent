@@ -1,714 +1,115 @@
 # VoxIntent
 
-> **A voice-first, zero-trust interface for safe Ethereum Sepolia transactions.**
->
-> Speak an intent. Review the plan. Approve once. Verify what actually happened on-chain.
-
-<div align="center">
-
-![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)
-![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=111827)
-![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)
-![Network](https://img.shields.io/badge/Network-Ethereum%20Sepolia-627EEA?logo=ethereum&logoColor=white)
-
-
-</div>
-
----
-
-## Contents
-
-- [What is VoxIntent?](#what-is-voxintent)
-- [Why the architecture is different](#why-the-architecture-is-different)
-- [System architecture](#system-architecture)
-- [End-to-end workflow](#end-to-end-workflow)
-- [API reference](#api-reference)
-- [Execution state machine](#execution-state-machine)
-- [Security model](#security-model)
-- [Project structure](#project-structure)
-- [Local setup](#local-setup)
-- [Testing](#testing)
-- [Production hardening](#production-hardening)
-- [Technical notes](#technical-notes)
-
----
-
-## What is VoxIntent?
-
-VoxIntent turns natural-language requests such as:
-
-```text
-Send 0.05 ETH to Rahul
-Send 25 USDC to Alice
-Check my balance
-```
-
-into a controlled transaction workflow for **Ethereum Sepolia**.
-
-The LLM is used only at the **interpretation boundary**. It never signs, constructs, or broadcasts a transaction. Every executable request must pass through deterministic schema validation, address-book resolution, transaction simulation, firewall checks, explicit confirmation, approval-token validation, and post-execution verification.
-
-### Supported actions
-
-| Spoken intent | Backend action | Can broadcast? |
-|---|---|---:|
-| Check wallet balance | `balance` | No — read-only |
-| Send native Ether | `send_eth` | Yes, after all gates pass |
-| Send Circle USDC | `send_usdc` | Yes, after all gates pass |
-
-### Core principles
-
-- **LLM is untrusted.** It proposes structured data; deterministic code decides what is valid.
-- **Address-book only.** Users name contacts; arbitrary wallet addresses are not accepted by the fallback parser.
-- **Preview before approval.** The UI shows confirmed facts separately from estimated runtime values.
-- **One-time authorization.** Approval tokens are short-lived, parameter-bound, and deleted before execution awaits.
-- **Fail closed.** Unknown recipients, bad simulation, insufficient funds, changed parameters, stale previews, WARN, and BLOCK states cannot execute.
-- **Verify reality.** A successful receipt is not the end: balance deltas and a typed checklist explain what was confirmed.
-
----
-
-## Why the architecture is different
-
-Most voice-to-transaction demos connect speech directly to a wallet action. VoxIntent deliberately inserts a **deterministic safety corridor** between language and execution:
-
-```text
-Natural language  →  Structured intent  →  Validated preview  →  Explicit approval  →  Verified result
-       LLM                 Zod/schema             Firewall              Single-use token          On-chain checks
-```
-
-The design keeps the convenient conversational interface while ensuring the final transaction is derived from validated backend state—not from raw model output or frontend state.
-
----
-
-## System architecture
-
-```mermaid
-flowchart LR
-    U[User voice or text] --> FE[React + Vite frontend]
-    FE -->|POST /api/process| API[Express API]
-
-    API --> EXT[Intent extractor]
-    EXT --> GEM[Google Gemini]
-    EXT --> FALL[Deterministic regex fallback]
-
-    API --> VAL[Strict intent validation]
-    VAL --> DB[(MongoDB address book)]
-    VAL --> CHAIN[Sepolia blockchain core]
-
-    CHAIN --> BUILD[Build unsigned ETH / USDC tx]
-    BUILD --> SIM[EVM simulation + gas estimate]
-    SIM --> FW[Intent Firewall]
-    FW --> TOKEN[Short-lived approval token]
-
-    TOKEN -->|POST /api/execute + confirmed=true| REVAL[Revalidate everything]
-    REVAL --> SIGN[Server wallet signs and broadcasts]
-    SIGN --> RPC[Ethereum Sepolia RPC]
-    RPC --> VERIFY[Receipt + tx fields + balance deltas]
-    VERIFY --> FE
-
-    style U fill:#eef2ff,stroke:#6366f1,color:#111827
-    style FE fill:#ecfeff,stroke:#0891b2,color:#111827
-    style API fill:#eff6ff,stroke:#2563eb,color:#111827
-    style FW fill:#fff7ed,stroke:#ea580c,color:#111827
-    style TOKEN fill:#fefce8,stroke:#ca8a04,color:#111827
-    style VERIFY fill:#f0fdf4,stroke:#16a34a,color:#111827
-```
-
-### Component responsibilities
-
-| Component | Responsibility | Trust level |
-|---|---|---|
-| React frontend | Voice/text input, plan card, comparison panel, confirmation UI, verification display | Untrusted presentation layer |
-| Express API | Input validation, orchestration, rate limiting, CORS, security headers | Trusted control plane |
-| Gemini extractor | Converts natural language into a candidate intent | Untrusted interpreter |
-| Regex fallback | Deterministic recovery for unambiguous supported phrases | Constrained parser |
-| Intent validator | Strict action, amount, confidence, and recipient validation | Deterministic gate |
-| MongoDB address book | Maps contact names to wallet addresses | Source of recipient truth |
-| Intent Firewall | Balance, simulation, gas, recipient, amount, and policy decisions | Deterministic policy engine |
-| Approval-token store | Single-use, short-lived authorization binding | In-memory prototype store |
-| viem blockchain core | Sepolia chain checks, transaction construction, signing, receipt verification | Execution boundary |
-
-### Repository graph at a glance
-
-The repository graph contains the following major communities and hubs:
-
-- **Blockchain Backend Core:** `constructUnsignedTransaction()`, `simulateAndPreviewTransaction()`, `executeAndVerifyTransaction()`, `publicClient`, `walletClient`, `evaluateRisk()`
-- **Frontend React App:** `App()`, typed API response models, plan card, comparison UI, checklist UI
-- **Database & Startup:** `connectDB()`, `getContactsCollection()`, `validateIntent()`, `startServer()`
-- **Backend Dependencies and Scripts:** Express, viem, MongoDB, Gemini, TypeScript, test tooling
-- **No import cycles detected** in the generated repository graph.
-
-### Visual system architecture
-
-![VoxIntent System Architecture](https://private-us-east-1.manuscdn.com/sessionFile/aHYYwSdIWt2N8Cg6yqKAQQ/sandbox/GGjjXbj8XJWdnh14dxHczw-images_1791643778801_na1fn_L2hvbWUvdWJ1bnR1L3ZveC1pbnRlbnQtYXVkaXQvZG9jcy92b3hpbnRlbnQtc3lzdGVtLWFyY2hpdGVjdHVyZQ.webp?Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly9wcml2YXRlLXVzLWVhc3QtMS5tYW51c2Nkbi5jb20vc2Vzc2lvbkZpbGUvYUhZWXdTZElXdDJOOENnNnlxS0FRUS9zYW5kYm94L0dHampYYmo4WEpXZG5oMTRkeEhjenctaW1hZ2VzXzE3OTE2NDM3Nzg4MDFfbmExZm5fTDJodmJXVXZkV0oxYm5SMUwzWnZlQzFwYm5SbGJuUXRZWFZrYVhRdlpHOWpjeTkyYjNocGJuUmxiblF0YzNsemRHVnRMV0Z5WTJocGRHVmpkSFZ5WlEud2VicCIsIkNvbmRpdGlvbiI6eyJEYXRlTGVzc1RoYW4iOnsiQVdTOkVwb2NoVGltZSI6MTc5MzQ5MTIwMH19fV19&Key-Pair-Id=K2QY5QTL8JSY6C&Signature=MEYCIQDVolhxzz-MhBJ2m5OInVXw5Bcz5CMkeli1f5ECowdw7wIhAJ~kcQeg4f3iRU4bHt2pCuYyXor0ZBWnMarQ83FI~OlM)
-
----
-
-## End-to-end workflow
-
-### 1. Process and preview workflow
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant UI as React UI
-    participant API as POST /api/process
-    participant LLM as Gemini
-    participant Fallback as Regex fallback
-    participant DB as Address book
-    participant RPC as Sepolia RPC
-    participant FW as Intent Firewall
-
-    User->>UI: Speak or type request
-    UI->>API: { text }
-    API->>LLM: Extract candidate JSON intent
-    alt Gemini timeout, error, or unusable output
-        API->>Fallback: Parse supported unambiguous phrase
-        Fallback-->>API: Candidate intent or fail closed
-    else Gemini returns valid candidate
-        LLM-->>API: Candidate intent
-    end
-    API->>DB: Resolve contact name
-    DB-->>API: Canonical recipient address
-    API->>RPC: Check Sepolia chain + wallet balances
-    API->>RPC: Construct and simulate unsigned transaction
-    RPC-->>API: Gas estimate, simulation result, preview
-    API->>FW: Evaluate confidence, recipient, amount, balance, gas
-    FW-->>API: PASS, WARN, or BLOCK
-    API-->>UI: Intent + preview + risk + optional approval token
-    UI-->>User: Plan card and “What you said vs. what executes”
-```
-
-### 2. Execute and verify workflow
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant UI as React UI
-    participant API as POST /api/execute
-    participant Store as Approval token Map
-    participant RPC as Sepolia RPC
-    participant Wallet as Server wallet
-
-    User->>UI: Click Confirm and Send
-    UI->>API: Send intent and approval token
-    API->>Store: Claim and delete token synchronously
-    API->>API: Validate intent and compare token bindings
-    API->>RPC: Re-check chain, balances, simulation, firewall, gas cap
-    API->>RPC: Capture pre-execution balances
-    API->>Wallet: Sign and broadcast exact transaction
-    Wallet-->>API: Transaction hash
-
-    alt Receipt times out
-        API-->>UI: Return pending status and hash
-        UI-->>User: Do not resubmit
-    else Receipt confirms
-        API->>RPC: Fetch receipt and broadcast transaction
-        API->>RPC: Capture post-execution balances
-        API->>API: Compute exact bigint deltas
-        API-->>UI: Return checklist and balance verification
-        UI-->>User: Show verified or inconclusive result
-    end
-```
-
-### 3. What is actually verified?
-
-```mermaid
-flowchart TD
-    A[Receipt confirmed] --> B{Broadcast fields match?}
-    B -- No --> X[Fail execution result]
-    B -- Yes --> C[Read post-execution balances]
-    C -- RPC error --> I[INCONCLUSIVE\nReceipt is still confirmed]
-    C -- Success --> D{Expected deltas match?}
-    D -- No --> M[MISMATCH\nReceipt is still confirmed]
-    D -- Yes --> P[PASSED\nTransaction and balances verified]
-
-    style X fill:#fee2e2,stroke:#dc2626,color:#111827
-    style I fill:#fef3c7,stroke:#d97706,color:#111827
-    style M fill:#fee2e2,stroke:#dc2626,color:#111827
-    style P fill:#dcfce7,stroke:#16a34a,color:#111827
-```
-
----
-
-## API reference
-
-Base URL during local development: `http://localhost:3000`
-
-### `GET /health`
-
-Lightweight backend health check.
-
-```bash
-curl http://localhost:3000/health
-```
-
-```json
-{
-  "status": "ok",
-  "message": "Backend is running"
-}
-```
-
----
-
-### `POST /api/process`
-
-Extracts, validates, resolves, simulates, evaluates, and previews an intent.
-
-#### Request
-
-The body must contain exactly one field: `text`. Maximum length: **500 characters**.
-
-```bash
-curl -X POST http://localhost:3000/api/process \
-  -H 'Content-Type: application/json' \
-  -d '{"text":"Send 25 USDC to Alice"}'
-```
-
-#### Successful transfer response shape
-
-```json
-{
-  "intent": {
-    "action": "send_usdc",
-    "amount": "25",
-    "recipient": "Alice",
-    "confidence": 0.97
-  },
-  "resolvedAddress": "0x...",
-  "preview": {
-    "network": "sepolia",
-    "asset": "USDC",
-    "contractAddress": "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
-    "sender": "0x...",
-    "recipient": "0x...",
-    "amount": "25",
-    "amountRaw": "25000000",
-    "amountEth": "0",
-    "estimatedGas": "65000",
-    "gasCostEth": "0.00013",
-    "totalCostEth": "0.00013",
-    "simulationStatus": "success"
-  },
-  "risk": {
-    "verdict": "PASS",
-    "reasons": []
-  },
-  "approvalToken": "uuid-v4-token"
-}
-```
-
-#### Balance request
-
-```bash
-curl -X POST http://localhost:3000/api/process \
-  -H 'Content-Type: application/json' \
-  -d '{"text":"Check my balance"}'
-```
-
-A balance request returns `intent`, `balance`, and `risk`, but **never** returns a transaction preview or approval token.
-
-#### Important error cases
-
-| Status | Example reason |
-|---:|---|
-| `400` | Invalid body, empty text, unsupported intent, malformed amount, unknown contact |
-| `403` | Firewall `WARN` or `BLOCK` during execution-related validation |
-| `429` | Rate limit exceeded |
-| `500` | RPC or backend failure |
-
----
-
-### `POST /api/execute`
-
-Revalidates and executes a previously previewed transaction.
-
-#### Request
-
-```json
-{
-  "intent": {
-    "action": "send_eth",
-    "amount": "0.05",
-    "recipient": "Rahul",
-    "confidence": 0.97
-  },
-  "confirmed": true,
-  "approvalToken": "uuid-v4-token"
-}
-```
-
-The backend requires:
-
-- `confirmed === true`.
-- A valid UUID v4 approval token.
-- A token that has not expired or been used.
-- Exact match for sender, recipient, asset, amount, contract, network, gas limit, and maximum cost.
-- A fresh successful simulation and a second firewall PASS.
-
-#### Confirmed response
-
-```json
-{
-  "success": true,
-  "pending": false,
-  "hash": "0x...",
-  "message": "Transaction successfully executed, confirmed, and verified on-chain.",
-  "checklist": [
-    { "id": "receipt", "status": "passed" },
-    { "id": "recipient", "status": "passed" },
-    { "id": "intent", "status": "passed" },
-    { "id": "balance", "status": "passed" },
-    { "id": "hash", "status": "passed" }
-  ],
-  "balanceVerification": {
-    "status": "passed",
-    "asset": "ETH",
-    "preSenderEth": "10000000000000000000",
-    "postSenderEth": "9949958000000000000",
-    "senderEthDelta": "50042000000000000",
-    "actualGasFeeWei": "42000000000000",
-    "expectedTransferUnits": "50000000000000000"
-  }
-}
-```
-
-#### Pending response
-
-A broadcast can succeed even when receipt confirmation times out. In this case the backend returns HTTP `200` with `pending: true`:
-
-```json
-{
-  "success": false,
-  "pending": true,
-  "hash": "0x...",
-  "message": "Transaction broadcast; receipt and balance verification pending.",
-  "checklist": [
-    { "id": "hash", "status": "passed" },
-    { "id": "receipt", "status": "pending" },
-    { "id": "recipient", "status": "pending" },
-    { "id": "intent", "status": "pending" },
-    { "id": "balance", "status": "pending" }
-  ],
-  "balanceVerification": {
-    "status": "pending",
-    "asset": "ETH"
-  }
-}
-```
-
-> **Never resubmit a pending transaction.** Use the transaction hash to monitor Sepolia confirmation.
-
----
-
-## Execution state machine
-
-```mermaid
-stateDiagram-v2
-    [*] --> Idle
-    Idle --> Processing: Submit text / voice
-    Processing --> PreviewReady: Valid intent + simulation success + PASS
-    Processing --> ReadOnlyBalance: action = balance
-    Processing --> Blocked: Invalid / WARN / BLOCK / simulation failure
-
-    PreviewReady --> Stale: User edits request
-    Stale --> Processing: Reprocess revised request
-    PreviewReady --> AwaitingConfirmation: User reviews plan
-    AwaitingConfirmation --> Broadcasting: Confirm + valid token
-    AwaitingConfirmation --> Stale: Modify plan
-
-    Broadcasting --> Pending: Receipt timeout
-    Broadcasting --> ReceiptConfirmed: Receipt success
-    Broadcasting --> Reverted: Receipt reverted
-
-    ReceiptConfirmed --> Verified: Balance deltas match
-    ReceiptConfirmed --> Inconclusive: Post-balance RPC failure
-    ReceiptConfirmed --> Mismatch: Balance deltas differ
-
-    Verified --> [*]
-    Inconclusive --> [*]
-    Mismatch --> [*]
-    Pending --> [*]
-    Reverted --> [*]
-    Blocked --> [*]
-    ReadOnlyBalance --> [*]
-```
-
----
-
-## Security model
-
-### Trust boundaries
-
-```mermaid
-flowchart TB
-    subgraph Untrusted[Untrusted inputs]
-        Speech[Speech transcription]
-        Text[Typed text]
-        Model[Gemini output]
-        Browser[Frontend state]
-    end
-
-    subgraph Deterministic[Deterministic backend gates]
-        Schema[Strict schema validation]
-        Contact[Address-book resolution]
-        Tx[Unsigned transaction construction]
-        Sim[Simulation + gas checks]
-        Firewall[Intent Firewall]
-        Approval[Bound approval token]
-        Revalidation[Execution-time revalidation]
-    end
-
-    subgraph Protected[Protected execution]
-        Key[Server private key]
-        Sepolia[Ethereum Sepolia RPC]
-        Verify[Receipt + balance verification]
-    end
-
-    Speech --> Schema
-    Text --> Schema
-    Model --> Schema
-    Browser --> Revalidation
-    Schema --> Contact --> Tx --> Sim --> Firewall --> Approval --> Revalidation
-    Revalidation --> Key --> Sepolia --> Verify
-
-    style Untrusted fill:#fef2f2,stroke:#ef4444,color:#111827
-    style Deterministic fill:#eff6ff,stroke:#2563eb,color:#111827
-    style Protected fill:#f0fdf4,stroke:#16a34a,color:#111827
-```
-
-### Security invariants
-
-1. **Sepolia-only:** chain ID must be `11155111` during startup, simulation, and execution.
-2. **Official USDC only:** configured contract must match Circle’s Ethereum Sepolia USDC contract:
-   `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`.
-3. **No arbitrary recipients:** contacts resolve through MongoDB address-book records.
-4. **No client-controlled transaction payload:** the backend reconstructs the unsigned transaction from validated intent.
-5. **No approval on unsafe preview:** only successful simulation plus firewall `PASS` produces a token.
-6. **Token binding:** token fields include sender, recipient, asset, amount, raw amount, contract, network, gas estimate, and cost cap.
-7. **Single use:** token is deleted before async execution work begins.
-8. **Fresh execution checks:** the backend revalidates intent, chain, balance, simulation, gas, and firewall state immediately before broadcast.
-9. **No false success:** `pending`, `inconclusive`, and `mismatch` states are represented separately from verified success.
-10. **Local-only binding:** the prototype binds to `127.0.0.1`, not `0.0.0.0`.
-
-> **Prototype limitation:** approval tokens currently live in an in-memory `Map`. A horizontally scaled deployment must use a shared atomic store such as Redis with TTL and `GETDEL`/Lua semantics.
-
----
-
-## Project structure
-
-```text
-Vox-Intent/
-├── backend/
-│   ├── src/
-│   │   ├── index.ts                    # Express app and API routes
-│   │   ├── extractor.ts                # Gemini + fallback extraction
-│   │   ├── fallback.ts                 # Deterministic regex parser
-│   │   ├── intent.ts                   # Strict intent validation + contact resolution
-│   │   ├── firewall.ts                  # Deterministic risk engine
-│   │   ├── blockchain.ts               # Sepolia tx, simulation, execution, verification
-│   │   ├── db.ts                       # MongoDB address book
-│   │   ├── intent-comparison.ts        # Shared comparison/checklist types
-│   │   ├── test-setup.ts               # Isolated test configuration
-│   │   ├── phase-b.test.ts             # Phase B regression tests
-│   │   └── phase-c.test.ts             # Balance verification tests
-│   └── package.json
-├── frontend/
-│   ├── src/
-│   │   ├── App.tsx                    # Main product workflow and UI
-│   │   ├── App.css                    # Component styling
-│   │   ├── index.css                  # Global styling and theme
-│   │   └── intent-comparison.ts       # Frontend comparison/checklist types
-│   └── package.json
-├── .env.example
-└── README.md
-```
-
----
-
-## Local setup
-
-### Prerequisites
-
-- Node.js **20+**
-- npm
-- Google Gemini API key
-- Sepolia RPC URL
-- A dedicated wallet private key funded only with testnet ETH and, if needed, Sepolia USDC
-
-### 1. Install dependencies
-
-```bash
-git clone https://github.com/tusharvaskarsharma/Vox-Intent.git
-cd Vox-Intent
-
-cd backend
-npm install
-
-cd ../frontend
-npm install
-```
-
-### 2. Configure environment
-
-Create a root `.env` file from the example:
-
-```bash
-cd ..
-cp .env.example .env
-```
-
-```env
-PORT=3000
-FRONTEND_URL=http://localhost:5173
-
-GEMINI_API_KEY=your_gemini_api_key_here
-
-SEPOLIA_RPC_URL=https://rpc2.sepolia.org
-SEPOLIA_PRIVATE_KEY=0x_your_testnet_private_key_here
-SEPOLIA_USDC_CONTRACT_ADDRESS=0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238
-
-ADDRESS_BOOK={"Rahul":"0x...","Alice":"0x..."}
-```
-
-**Never commit `.env` or a real private key.** Use a dedicated Sepolia-only wallet.
-
-### 3. Run the backend
-
-```bash
-cd backend
-npm run dev
-```
-
-Backend: `http://localhost:3000`
-
-### 4. Run the frontend
-
-In a second terminal:
-
-```bash
-cd frontend
-npm run dev
-```
-
-Frontend: `http://localhost:5173`
-
-### 5. Verify the backend
-
-```bash
-curl http://localhost:3000/health
-```
-
----
-
-## Testing
-
-The backend suite is self-contained and does not require a funded wallet or live user secrets.
-
-```bash
-cd backend
+A voice and text interface for one operator and one Ethereum Sepolia wallet. Use a dedicated test wallet with no mainnet assets. The server currently signs transactions. Anybody with the operator password can authorize spending within the configured limits.
+
+**Deployment blocker.** The reviewed lockfile pins MongoDB 7.7.0. The app refuses SRV URIs on affected drivers. Before deploying, update to a patched driver, review the dependency audit, rerun the suite and commit the new lockfile. See [MongoDB advisory GHSA-qmhq-mh7j-xr7c](https://github.com/mongodb/node-mongodb-native/security/advisories/GHSA-qmhq-mh7j-xr7c).
+
+## Quick start
+
+Use Node 22.12+ or 24 LTS with npm. Node 20.19+ on the 20.x line also satisfies the package engines. Run from the repository root.
+
+1. Copy `.env.example` to `.env` only for a new checkout. Keep any existing settings private. Set a fresh Sepolia key and an HTTPS RPC URL. Leave `ADDRESS_BOOK={}` and add verified contacts in the app.
+2. Install and configure the backend in an interactive terminal.
+
+   ```sh
+   cd backend
+   npm ci
+   npm run setup-password
+   npm run dev
+   ```
+
+   The password helper asks twice without echoing the password. It stores a random salt and scrypt hash in the root `.env`. A static access token from earlier releases no longer works. Restart the service after rotating credentials.
+3. Open another terminal in the repository root.
+
+   ```sh
+   cd frontend
+   npm ci
+   npm run dev
+   ```
+
+4. Open [localhost:5173](http://localhost:5173), sign in, then try **Check my balance**. The local health endpoint is [127.0.0.1:3000/health](http://127.0.0.1:3000/health).
+5. In **Contacts**, verify the full destination address before saving. For a contact you actually registered, use a phrase such as **Send 0.05 ETH to Rahul** or **Transfer 25 USDC to Alice**. Dictation uses Indian English, stops after one sentence and analyzes automatically. Only a separate confirmation requests a signature. Use text if speech recognition is unavailable.
+
+Without a database URI, development launches a temporary MongoDB server. The first run may download a MongoDB binary. Its contacts, history and spending totals disappear when stopped. Use persistent MongoDB for durable limits. An existing address book seeds an empty collection on startup. Clear the seed after migration to avoid reimporting deleted contacts.
+
+## Execution and verification
+
+1. The API accepts up to 500 characters. Standard commands are parsed locally. If parsing fails and a Gemini key is set, the request text goes to Gemini. A proposed transfer must match a permitted command with the exact amount, asset and contact. Use decimal strings with up to 18 ETH or 6 USDC fractional digits.
+2. Contacts resolve case-insensitively. A spelling suggestion never selects a recipient. Zero addresses, self-transfers and ambiguous recipients are blocked. The backend checks chain ID 11155111 and pins Circle's Sepolia USDC contract and six decimals.
+3. The preview contains the raw gas estimate, a 10% gas buffer, a 20% fee buffer over the quoted price, and the maximum ETH debit. The USDC amount is additional to its ETH gas cost. Only a successful simulation and PASS can issue a five-minute approval. Transfers over half the relevant balance cannot execute.
+4. A new analysis supersedes the previous approval across tabs. The API binds approval to the login session and transaction details, consumes it once, rechecks balances, simulation and fees, then signs with the displayed EIP-1559 caps. A busy signer rejects another send. Daily limits count transfer amounts, excluding gas. MongoDB reserves exact units per signer, asset and UTC date before sending. Reservations remain counted after uncertain broadcasts and reverts to avoid double spending.
+5. The API records the broadcast and returns a pending hash without waiting for mining. The browser polls while the result is open. **Never resubmit a pending or uncertain transaction.** Use History to recheck a pending hash or inspect Sepolia Etherscan. A missing hash after an RPC submission error requires checking wallet activity before retrying.
+6. Verification matches the receipt hash, transaction sender, destination, value and calldata. USDC also requires a matching Transfer log from the pinned contract. Snapshots at the mined block provide extra balance diagnostics. Other activity can affect them. Inconclusive or different balances do not establish a revert. Advanced shows integer amounts and fees.
+
+## API
+
+Send JSON with `Content-Type: application/json`. All wallet routes require the in-memory bearer token obtained at login. Never put credentials in URLs. No browser storage is required.
+
+| Route | Purpose |
+| --- | --- |
+| GET /health | Public service liveness |
+| POST /api/login | A password field returns token and expiresAt. Five failed attempts per minute per IP. |
+| POST /api/logout | Revoke the current session |
+| POST /api/process | One text field. Returns a balance or preview, risk, suggested spelling when relevant, and approvalToken and expiresAt on PASS. |
+| POST /api/execute | Exact returned intent, confirmed set to true, and approvalToken. Returns a pending hash. |
+| GET /api/tx/:hash | Check a tracked hash. Confirmed, pending or reverted. Preserve the hash even on HTTP errors. |
+| GET /api/history | Latest 50 broadcasts for the configured wallet |
+| GET /api/contacts | List contacts |
+| POST /api/contacts | Add name, walletAddress and matching confirmedAddress |
+| PUT /api/contacts/:id | Replace name and address with the same confirmation fields |
+| DELETE /api/contacts/:id | Supply the current confirmedAddress |
+
+Sign in again after a 401. For a stale approval, request a new preview. For a 429, wait before retrying. If a transfer may already have been submitted, check its status first.
+
+## Configuration
+
+Backend values belong in the root `.env` locally or the Render secret settings. Never commit the file, a wallet key, passwords, hashes, database URIs or RPC credentials.
+
+| Variable | Value and purpose |
+| --- | --- |
+| NODE_ENV | development locally, production on Render, test in the suite |
+| HOST | 127.0.0.1 locally, 0.0.0.0 on Render |
+| PORT | Defaults to 3000. Use the port supplied by Render. |
+| RENDER | Render sets true. Enables one trusted proxy hop. Leave unset for direct local access. |
+| FRONTEND_URL | One exact browser origin without a trailing slash. Production requires a public HTTPS hostname. |
+| VOXINTENT_PASSWORD_HASH | Required in all modes. Generated by the password helper with a 16-byte salt and 64-byte derived key encoded as hex separated by a colon. |
+| MONGODB_URI | Atlas connection string required in production. Database name is voxintent. |
+| ADDRESS_BOOK | Optional JSON object mapping contact names to verified addresses. Defaults to an empty book. |
+| SEPOLIA_PRIVATE_KEY | Dedicated 0x-prefixed testnet signing key. Backend only. |
+| SEPOLIA_RPC_URL | Sepolia HTTPS provider. Default https://rpc2.sepolia.org |
+| SEPOLIA_USDC_CONTRACT_ADDRESS | Required. 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238 |
+| MAX_ETH_TX / MAX_ETH_DAY | Per-send and UTC-day ETH caps. Defaults 1 and 3. |
+| MAX_USDC_TX / MAX_USDC_DAY | Per-send and UTC-day USDC caps. Defaults 100 and 300. |
+| GEMINI_API_KEY | Optional. Omit for local parsing only. |
+| GEMINI_MODEL | Defaults to gemini-3.5-flash-lite. [Google model lifecycle](https://aistudio.google.com/docs/deprecations) |
+| RUN_LIVE_RPC_TESTS | Tests only. Leave unset or false for offline runs. |
+| VITE_API_BASE_URL | Frontend build setting only. Public API origin without a trailing slash. Local default http://127.0.0.1:3000 |
+
+## Checks and dependency updates
+
+In `backend`, run `npm test` then `npm run build`. Tests use ephemeral accounts, temporary MongoDB and mocked broadcasts. The optional network suite is disabled by default. In `frontend`, run `npm run lint` and `npm run build`. The backend regression suite also exercises the frontend comparison and speech helpers.
+
+With access to npm, run the following in `backend` before public deployment.
+
+```sh
+npm install mongodb@^7.8.0
+npm audit fix
+npm audit --omit=dev
 npm test
-```
-
-The suite covers:
-
-- LLM extraction and malformed-output handling.
-- Deterministic regex fallback parsing.
-- Strict intent and amount validation.
-- Address-book recipient resolution.
-- ETH and USDC transaction construction.
-- Sepolia chain and Circle USDC contract enforcement.
-- Simulation and gas failure handling.
-- Firewall PASS/WARN/BLOCK decisions.
-- Approval-token replay and concurrency protection.
-- Stale request and revised-intent handling.
-- Plan-card and mismatch data.
-- Read-only balance behavior.
-- Pre-execution balance fail-closed behavior.
-- Post-execution ETH/USDC balance deltas.
-- Pending, reverted, mismatch, and inconclusive outcomes.
-- Five-item verification checklist consistency.
-
-Current verified baseline: **164 tests passed**.
-
-### Production builds
-
-```bash
-# Backend
-cd backend
-npm run build
-
-# Frontend
-cd ../frontend
 npm run build
 ```
 
----
+Run `npm audit fix`, `npm audit`, lint and build in `frontend` as well. Review lockfile changes and remaining advisories. Do not force incompatible upgrades.
 
-## Production hardening
+## Deploy a single-instance Sepolia demo
 
-This repository is a security-focused **Sepolia prototype**, not a production custody system. Before public or multi-user deployment:
+**Use one backend instance and one Node process per signer.** Login sessions, rate limits, one-time approvals and the send lock are local to that process. Restarts discard sessions and previews. If a database write fails after broadcast, the process keeps the hash in memory and retries persistence on polling. A restart before persistence can lose that record. Check the explorer before retrying.
 
-- Replace the in-memory approval-token `Map` with a distributed atomic store and TTL.
-- Add authentication and session-bound approval tokens.
-- Use HTTPS/TLS and a hardened reverse proxy.
-- Move signing to a dedicated wallet service, HSM, or custody provider.
-- Never expose a private key through frontend code or browser storage.
-- Add structured audit logs without logging secrets or private transaction data unnecessarily.
-- Add nonce management, replacement-transaction policy, and RPC failover.
-- Validate receipt gas metadata strictly; missing fee fields should produce an inconclusive verification state rather than assuming zero.
-- Reject or explicitly model same-address USDC transfers.
-- Run live Sepolia tests only with a dedicated, low-value test wallet.
-- Add monitoring for failed simulations, rejected approvals, RPC errors, and pending receipts.
+1. **MongoDB Atlas** — Create a cluster and a dedicated database user limited to the voxintent database. Allow the backend's outbound addresses in the Atlas network access list. Use TLS and a patched MongoDB driver. Configure the URI as a Render secret. Make sure existing contacts have unique names ignoring case before startup.
+2. **Render** — Create a web service with root `backend`, build command `npm ci --include=dev && npm run build`, start command `npm start`, and health path `/health`. Set production mode, HOST, the exact final frontend origin, password hash, database URI, wallet and RPC settings, token address and limits. Keep scaling at one. Only trust one proxy hop when clients cannot reach the application directly. See [Render port binding](https://render.com/docs/web-services#port-binding) and [Express proxy settings](https://expressjs.com/en/guide/behind-proxies/).
+3. **Vercel** — Set root `frontend`, Vite preset, build `npm run build`, output `dist`. Set only the public `VITE_API_BASE_URL` to the HTTPS Render origin. Redeploy after changing it. Update Render's FRONTEND_URL to the final Vercel origin. See [Vercel Vite deployment](https://vercel.com/docs/frameworks/frontend/vite).
+4. **Verify** — Confirm HTTPS health, rejection of unapproved origins, login, logout and read-only balance. Review a preview without confirming it. Check that private settings are absent from the frontend bundle.
 
----
+This prototype has a single operator, a server-held key, and no cross-instance coordination. It is unsuitable for production custody or mainnet funds.
 
-## Technical notes
-
-### Exact amount handling
-
-Amounts are accepted as validated decimal strings and converted to integer base units:
-
-- ETH: wei via `parseEther()`.
-- USDC: 6-decimal micro-units via `parseUnits(amount, 6)`.
-- Balance deltas and gas costs are compared with `bigint`, avoiding floating-point rounding.
-
-### Verification statuses
-
-| Status | Meaning |
-|---|---|
-| `passed` | The expected condition was confirmed. |
-| `failed` | The condition was checked and did not match. |
-| `pending` | The transaction has been broadcast, but receipt confirmation is not complete. |
-| `inconclusive` | The receipt may be confirmed, but a required verification read failed. |
-
-### Network scope
-
-- Chain: **Ethereum Sepolia**
-- Chain ID: **11155111**
-- USDC: Circle Ethereum Sepolia contract
-- Explorer: [Sepolia Etherscan](https://sepolia.etherscan.io/)
-
----
-
-## Final mental model
-
-```text
-The model can suggest.
-The address book can resolve.
-The simulator can estimate.
-The firewall can approve.
-Only the validated backend can execute.
-The chain can confirm.
-The balance delta can prove what happened.
-```
-
----
-
-<div align="center">
-
-**VoxIntent — conversational UX with deterministic transaction safety.**
-
-</div>
+See the proposed [MetaMask migration](METAMASK_PLAN.md) for browser signing and its limits.
