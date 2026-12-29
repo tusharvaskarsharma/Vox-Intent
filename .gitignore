@@ -4,4 +4,7 @@ build/
 .env
 .env.*
 !.env.example
+.voxintent-access
 .DS_Store
+/graphify-out/
+/.archify/
