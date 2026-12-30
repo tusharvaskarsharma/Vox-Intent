@@ -1,19 +1,22 @@
-import { useCallback, useState, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Info, LogOut, Mic, MicOff, Moon, RefreshCw, Send, Sun, XCircle } from 'lucide-react';
+import { AuthorizationCard } from './AuthorizationCard';
+import { BalanceCard, type WalletBalance } from './BalanceCard';
+import type { Contact } from './ContactsPanel';
 import { Directory } from './Directory';
-import { Result, type ExecuteResponse } from './Result';
-import { useReceipt } from './useReceipt';
-import { abortSpeech, listenOnce } from './speech';
+import { IconSwap } from './IconSwap';
 import { Login } from './Login';
-import gsap from 'gsap';
-import { Sun, Moon, Mic, Send, Shield, Info, CheckCircle2, AlertTriangle, XCircle, ShieldAlert, Wallet, RefreshCw, Edit3 } from 'lucide-react';
 import { Plan } from './Plan';
-import './index.css';
+import { Result, type ExecuteResponse } from './Result';
+import { WalletSidebar } from './WalletSidebar';
+import { abortSpeech, listenOnce } from './speech';
+import { useReceipt } from './useReceipt';
 import {
   type Intent,
-  type TransactionPreview,
   type RiskResult,
+  type TransactionPreview,
   detectMismatches,
-  isConfirmationAllowed
+  isConfirmationAllowed,
 } from './intent-comparison';
 
 declare global {
@@ -21,16 +24,6 @@ declare global {
     SpeechRecognition: any;
     webkitSpeechRecognition: any;
   }
-}
-
-type Verdict = 'PASS' | 'WARN' | 'BLOCK';
-
-interface WalletBalance {
-  walletAddress: string;
-  balanceEth: string;
-  balanceUsdc:string;
-  remaining:{ETH:string;USDC:string};
-  network: string;
 }
 
 interface ApiResponse {
@@ -46,73 +39,167 @@ interface ApiResponse {
   error?: string;
 }
 
-
 const apiBase = import.meta.env.VITE_API_BASE_URL;
 
+function expired(time: number) {
+  return Date.now() >= time;
+}
+
+function Countdown({ expires }: { expires: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const left = Math.max(0, Math.ceil((expires - now) / 1000));
+  return (
+    <span className={`text-xs tabular-nums ${left < 60 ? 'text-amber-300 font-medium' : 'text-slate-400'}`}>
+      Session expires in {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}
+    </span>
+  );
+}
+
 function App() {
-  const [session,setSession]=useState<{token:string;expires:number}|null>(null);
-  useEffect(()=>{
-    if (!session) return;
-    const timer=window.setTimeout(()=>setSession(null),Math.max(0,session.expires-Date.now()));
-    return ()=>clearTimeout(timer);
-  },[session]);
-  const signOut=useCallback(()=>setSession(null),[]);
-  if (!session) return <Login apiBase={apiBase} onLogin={(token,expires)=>setSession({token,expires})}/>;
-  return <WalletApp accessToken={session.token} signOut={signOut} expires={session.expires} />;
-}
-
-function expired(time:number) {return Date.now()>=time}
-
-function Countdown({expires}:{expires:number}){
-  const [now,setNow]=useState(Date.now);
-  useEffect(()=>{const id=setInterval(()=>setNow(Date.now()),1000);return ()=>clearInterval(id)},[]);
-  const left=Math.max(0,Math.ceil((expires-now)/1000));
-  return <p className={left<60?'text-warn text-sm':'text-text-secondary text-sm'}>Session expires in {Math.floor(left/60)}:{String(left%60).padStart(2,'0')}</p>;
-}
-
-function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=>void;expires:number}) {
-  const passwordRef=useRef<HTMLInputElement>(null);
+  const [session, setSession] = useState<{ token: string; expires: number } | null>(null);
   const [isDarkMode, setIsDarkMode] = useState(() => {
     const theme = localStorage.getItem('theme');
     return theme === 'dark' || (!theme && window.matchMedia('(prefers-color-scheme: dark)').matches);
   });
-  const [expiresAt, setExpiresAt] = useState(0);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDarkMode);
+  }, [isDarkMode]);
+
+  const toggleTheme = useCallback(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-theme-switching', 'true');
+    setIsDarkMode((prev) => {
+      const next = !prev;
+      localStorage.setItem('theme', next ? 'dark' : 'light');
+      root.classList.toggle('dark', next);
+      return next;
+    });
+    void window.getComputedStyle(root).color;
+    requestAnimationFrame(() => root.removeAttribute('data-theme-switching'));
+  }, []);
+
+  useEffect(() => {
+    if (!session) return;
+    const timer = window.setTimeout(() => setSession(null), Math.max(0, session.expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [session]);
+
+  const signOut = useCallback(() => setSession(null), []);
+
+  if (!session) {
+    return (
+      <Login
+        apiBase={apiBase}
+        onLogin={(token, expires) => setSession({ token, expires })}
+        isDarkMode={isDarkMode}
+        onToggleTheme={toggleTheme}
+      />
+    );
+  }
+
+  return (
+    <WalletApp
+      accessToken={session.token}
+      signOut={signOut}
+      expires={session.expires}
+      isDarkMode={isDarkMode}
+      onToggleTheme={toggleTheme}
+    />
+  );
+}
+
+function WalletApp({
+  accessToken,
+  signOut,
+  expires,
+  isDarkMode,
+  onToggleTheme,
+}: {
+  accessToken: string;
+  signOut: () => void;
+  expires: number;
+  isDarkMode: boolean;
+  onToggleTheme: () => void;
+}) {
+  const passwordRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<any>(null);
   const analyzedRef = useRef(false);
   const textRef = useRef('');
-  const headers = {
-    'Content-Type': 'application/json',
-    Authorization: 'Bearer ' + accessToken
-  };
+  const simulateIdRef = useRef(0);
 
-  const [requestText, setRequestText] = useState("");
-  const [lastAnalyzedText, setLastAnalyzedText] = useState("");
+  const [expiresAt, setExpiresAt] = useState(0);
+  const [requestText, setRequestText] = useState('');
+  const [lastAnalyzedText, setLastAnalyzedText] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
   const [intent, setIntent] = useState<Intent | null>(null);
   const [walletBalance, setWalletBalance] = useState<WalletBalance | null>(null);
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [contactsRev, setContactsRev] = useState(0);
   const [preview, setPreview] = useState<TransactionPreview | null>(null);
   const [risk, setRisk] = useState<RiskResult | null>(null);
   const [approvalToken, setApprovalToken] = useState<string | null>(null);
   const [isStale, setIsStale] = useState(false);
-
   const [isExecuting, setIsExecuting] = useState(false);
-  const [executionResult,setExecutionResult]=useState<ExecuteResponse|null>(null);
-  const [page,setPage]=useState<'Wallet'|'Contacts'|'History'>('Wallet');
-
+  const [executionResult, setExecutionResult] = useState<ExecuteResponse | null>(null);
+  const [page, setPage] = useState<'Wallet' | 'Contacts' | 'History'>('Wallet');
   const [isListening, setIsListening] = useState(false);
-  const recognitionRef = useRef<any>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const tabRefs = useRef<Record<'Wallet' | 'Contacts' | 'History', HTMLButtonElement | null>>({
+    Wallet: null,
+    Contacts: null,
+    History: null,
+  });
+  const [indicator, setIndicator] = useState({ left: 0, width: 0, ready: false });
 
-  const cardsContainerRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const simulateIdRef = useRef<number>(0);
+  useEffect(() => {
+    function measure() {
+      const btn = tabRefs.current[page];
+      const nav = navRef.current;
+      if (!btn || !nav) return;
+      setIndicator({
+        left: btn.offsetLeft,
+        width: btn.offsetWidth,
+        ready: true,
+      });
+    }
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [page]);
 
-  /**
-   * SECURITY INVARIANT:
-   * Any modification (typing, voice dictation, quick-edit) immediately invalidates
-   * any pending preview and approval token. In-flight requests are also invalidated.
-   * Stale results or previous approval tokens can NEVER be executed.
-   */
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer ' + accessToken,
+  };
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    fetch(apiBase + '/api/contacts', {
+      headers: { Authorization: 'Bearer ' + accessToken },
+      signal: ctrl.signal,
+      redirect: 'error',
+    })
+      .then((res) => {
+        if (res.status === 401) {
+          signOut();
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
+      .then((rows) => {
+        if (Array.isArray(rows) && !ctrl.signal.aborted) setContacts(rows);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [accessToken, contactsRev, signOut]);
+
   const handleTextChange = (newText: string) => {
     textRef.current = newText;
     setRequestText(newText);
@@ -128,10 +215,6 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
     setIsStale(Boolean(analyzedRef.current && newText.trim()));
   };
 
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', isDarkMode);
-  }, [isDarkMode]);
-
   useEffect(() => () => abortSpeech(recognitionRef), []);
 
   useEffect(() => {
@@ -143,59 +226,7 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
     return () => window.clearTimeout(timeout);
   }, [approvalToken, expiresAt, isExecuting]);
 
-  useReceipt(apiBase,accessToken,executionResult,setExecutionResult,signOut);
-
-  const toggleTheme = () => {
-    localStorage.setItem('theme', isDarkMode ? 'light' : 'dark');
-    setIsDarkMode(!isDarkMode);
-  };
-
-  // GSAP animation for dynamically appearing cards
-  useEffect(() => {
-    if (cardsContainerRef.current) {
-      const cards = cardsContainerRef.current.querySelectorAll('.animate-card');
-      const newCards = Array.from(cards).filter(card => !card.classList.contains('animated'));
-
-      if (newCards.length > 0) {
-        gsap.fromTo(newCards,
-          { opacity: 0, y: 30, scale: 0.98 },
-          {
-            opacity: 1,
-            y: 0,
-            scale: 1,
-            duration: 0.5,
-            stagger: 0.08,
-            ease: 'power3.out',
-            onComplete: () => {
-              newCards.forEach(c => c.classList.add('animated'));
-            }
-          }
-        );
-      }
-    }
-  }, [intent, walletBalance, preview, risk, executionResult, isStale]);
-
-  const toggleListening = () => {
-    if (isListening) {
-      abortSpeech(recognitionRef);
-      setIsListening(false);
-      return;
-    }
-
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      setErrorMsg("Your browser does not support the Web Speech API. Please try a browser like Chrome.");
-      return;
-    }
-
-    handleTextChange(textRef.current);
-    setIsListening(true);
-    setErrorMsg(null);
-    listenOnce(new SpeechRecognition(),recognitionRef,transcript=>{
-      handleTextChange(transcript);
-      void handleSimulate(transcript);
-    },()=>setIsListening(false),setErrorMsg);
-  };
+  useReceipt(apiBase, accessToken, executionResult, setExecutionResult, signOut);
 
   const handleSimulate = async (text = textRef.current) => {
     if (!text.trim() || isExecuting || isProcessing) return;
@@ -215,18 +246,12 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
     analyzedRef.current = true;
     setLastAnalyzedText(text.trim());
 
-    // Reset animated classes for clean GSAP transitions
-    if (cardsContainerRef.current) {
-      const cards = cardsContainerRef.current.querySelectorAll('.animate-card');
-      cards.forEach(c => c.classList.remove('animated'));
-    }
-
     try {
       const response = await fetch(`${apiBase}/api/process`, {
         method: 'POST',
         headers,
         redirect: 'error',
-        body: JSON.stringify({ text: text.trim() })
+        body: JSON.stringify({ text: text.trim() }),
       });
 
       let data: ApiResponse = {};
@@ -237,34 +262,33 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
         throw new Error('Received invalid non-JSON response from server');
       }
 
-      // If user modified text or started another simulation while in-flight, discard stale response
-      if (currentSimulateId !== simulateIdRef.current) {
-        return;
-      }
-
-      if (response.status===401) return signOut();
+      if (currentSimulateId !== simulateIdRef.current) return;
+      if (response.status === 401) return signOut();
       if (!response.ok) {
-        if(data.suggestion)throw new Error('Unknown contact. Did you mean '+data.suggestion+'? Enter the full name and analyze again.');
-        if(data.error==='Unknown recipient')throw new Error('Contact not found. Check the spelling or add it under Contacts.');
+        if (data.suggestion) {
+          throw new Error(
+            'Unknown contact. Did you mean ' + data.suggestion + '? Enter the full name and analyze again.'
+          );
+        }
+        if (data.error === 'Unknown recipient') {
+          throw new Error('Contact not found. Check the spelling or add it under Contacts.');
+        }
         throw new Error(data.details || data.error || 'Please repeat the amount, asset and contact.');
       }
 
       if (data.intent) setIntent(data.intent);
       if (data.balance) setWalletBalance(data.balance);
       if (data.preview) {
-        // Ensure recipient address is populated
-        const previewWithRecipient = {
+        setPreview({
           ...data.preview,
-          recipient: data.preview.recipient || data.resolvedAddress || ''
-        };
-        setPreview(previewWithRecipient);
+          recipient: data.preview.recipient || data.resolvedAddress || '',
+        });
       }
       if (data.risk) setRisk(data.risk);
       if (data.approvalToken && data.expiresAt && !expired(data.expiresAt)) {
         setExpiresAt(data.expiresAt);
         setApprovalToken(data.approvalToken);
       }
-
     } catch (err) {
       if (currentSimulateId === simulateIdRef.current) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -276,21 +300,54 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
     }
   };
 
-  /**
-   * Executes the transaction with the backend.
-   * Only permitted when isConfirmationAllowed(...) is true.
-   */
+  const toggleListening = () => {
+    if (isListening) {
+      abortSpeech(recognitionRef);
+      setIsListening(false);
+      return;
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setErrorMsg('Your browser does not support voice dictation. Type your command below instead.');
+      return;
+    }
+
+    handleTextChange(textRef.current);
+    setIsListening(true);
+    setErrorMsg(null);
+    listenOnce(
+      new SpeechRecognition(),
+      recognitionRef,
+      (transcript) => {
+        handleTextChange(transcript);
+        void handleSimulate(transcript);
+      },
+      () => setIsListening(false),
+      setErrorMsg
+    );
+  };
+
+  const comparison = detectMismatches(lastAnalyzedText || requestText, intent, preview);
+  const canConfirm =
+    !isListening &&
+    !comparison.hasMismatch &&
+    isConfirmationAllowed(intent, preview, risk, approvalToken, isStale);
+
   const handleExecute = async () => {
     if (isExecuting || !canConfirm || expired(expiresAt)) {
-      setErrorMsg("Confirmation blocked: Invalidation, firewall policy, or simulation check not satisfied.");
+      setErrorMsg('Confirmation blocked: Invalidation, firewall policy, or simulation check not satisfied.');
       return;
     }
 
     abortSpeech(recognitionRef);
     setIsListening(false);
-    const password=passwordRef.current?.value;
-    if(!password){setErrorMsg('Re-enter your password to send.');return}
-    passwordRef.current!.value='';
+    const password = passwordRef.current?.value;
+    if (!password) {
+      setErrorMsg('Re-enter your password to send.');
+      return;
+    }
+    passwordRef.current!.value = '';
     setIsExecuting(true);
     try {
       const response = await fetch(`${apiBase}/api/execute`, {
@@ -299,9 +356,10 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
         redirect: 'error',
         body: JSON.stringify({
           intent,
-          password,confirmed: true,
-          approvalToken
-        })
+          password,
+          confirmed: true,
+          approvalToken,
+        }),
       });
 
       let data: ExecuteResponse = {};
@@ -312,14 +370,19 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
         throw new Error('Received invalid non-JSON response from server');
       }
 
-      if (response.status===401) return signOut();
+      if (response.status === 401) return signOut();
       if (!response.ok) {
         setExecutionResult({ success: false, error: data.error || 'Execution rejected.', hash: data.hash });
         return;
       }
       const verifiedStatus = data.balanceVerification?.status;
-      if (!data.hash || (!data.pending && (data.success !== true ||
-          !verifiedStatus || !['passed', 'inconclusive', 'mismatch'].includes(verifiedStatus)))) {
+      if (
+        !data.hash ||
+        (!data.pending &&
+          (data.success !== true ||
+            !verifiedStatus ||
+            !['passed', 'inconclusive', 'mismatch'].includes(verifiedStatus)))
+      ) {
         throw new Error('Unrecognized execution response');
       }
       setExecutionResult(data);
@@ -332,301 +395,329 @@ function WalletApp({accessToken,signOut,expires}:{accessToken:string;signOut:()=
   };
 
   const focusInputForModification = () => {
-    if (inputRef.current) {
-      inputRef.current.focus();
-      inputRef.current.select();
-    }
+    inputRef.current?.focus();
+    inputRef.current?.select();
   };
 
-  const getVerdictIcon = (verdict: Verdict) => {
-    if (verdict === 'PASS') return <CheckCircle2 className="w-9 h-9 text-success" />;
-    if (verdict === 'WARN') return <AlertTriangle className="w-9 h-9 text-warn" />;
-    return <ShieldAlert className="w-9 h-9 text-danger" />;
-  };
-
-  // Run mismatch detection between transcribed voice input and backend validated intent
-  const comparison = detectMismatches(lastAnalyzedText || requestText, intent, preview);
-
-  const canConfirm = !isListening && !comparison.hasMismatch && isConfirmationAllowed(intent, preview, risk, approvalToken, isStale);
+  const firstRecipient = contacts[0]?.name || 'Rahul';
+  const secondRecipient = contacts[1]?.name || firstRecipient;
+  const samplePrompts = [
+    'Check my balance',
+    `Send 0.01 ETH to ${firstRecipient}`,
+    `Pay 1 USDC to ${secondRecipient}`,
+  ];
+  const step = executionResult ? 3 : intent && !isStale ? 2 : 1;
 
   return (
-    <div className="w-full max-w-4xl mx-auto pb-24 perspective-container px-4 sm:px-6">
-      {/* Header */}
-      <header className="flex flex-wrap gap-2 items-center justify-between py-4 mb-3 border-b border-surface-border">
-        <div className="flex items-center gap-3">
-          <img
-            src="/logo.png"
-            alt="VoxIntent Logo"
-            className="w-10 h-10 rounded-xl object-contain shadow-lg shadow-accent/25 border border-white/10"
-          />
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-text-primary">VoxIntent</h1>
-            <p className="text-xs text-text-secondary">Voice wallet</p>
+    <div className="min-h-screen flex flex-col">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
+
+      <header className="bg-slate-950 text-slate-100 border-b border-slate-800">
+        <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <img
+              src="/logo.png"
+              alt=""
+              className="w-9 h-9 rounded-lg object-contain border border-slate-700"
+            />
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-bold tracking-tight text-white">VoxIntent</h1>
+                <span className="px-2 py-0.5 rounded text-xs font-mono font-medium bg-slate-800 border border-slate-700 text-sky-300">
+                  Sepolia
+                </span>
+              </div>
+              <Countdown expires={expires} />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="pressable inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+              aria-label={isDarkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+            >
+              <IconSwap
+                active={isDarkMode}
+                activeIcon={<Sun className="w-4 h-4" />}
+                inactiveIcon={<Moon className="w-4 h-4" />}
+              />
+            </button>
+            <button
+              type="button"
+              className="pressable inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900 border border-slate-700 text-slate-100 hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              disabled={isExecuting}
+              onClick={() => {
+                void fetch(apiBase + '/api/logout', { method: 'POST', headers, redirect: 'error' }).catch(() => {});
+                signOut();
+              }}
+            >
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              Sign out
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-4">
-          <div className="px-3 py-1.5 rounded-full bg-accent/10 border border-accent/20 flex items-center gap-2">
-            <div className="w-2 h-2 rounded-full bg-accent animate-pulse"></div>
-            <span className="text-xs font-mono font-medium text-accent">Sepolia</span>
-          </div>
-          <button
-            onClick={toggleTheme}
-            className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
-            aria-label="Toggle theme"
-          >
-            {isDarkMode ? <Sun className="w-5 h-5 text-text-secondary" /> : <Moon className="w-5 h-5 text-text-secondary" />}
-          </button>
-        </div>
+        <nav
+          ref={navRef}
+          aria-label="Wallet views"
+          className="relative w-full max-w-6xl mx-auto px-4 sm:px-6 flex gap-1 border-t border-slate-800/80"
+        >
+          {(['Wallet', 'Contacts', 'History'] as const).map((item) => {
+            const active = page === item;
+            return (
+              <button
+                key={item}
+                ref={(el) => {
+                  tabRefs.current[item] = el;
+                }}
+                type="button"
+                disabled={isExecuting}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => {
+                  if (active) return;
+                  abortSpeech(recognitionRef);
+                  setIsListening(false);
+                  if (!executionResult) handleTextChange(textRef.current);
+                  setPage(item);
+                }}
+                className={`pressable min-h-[44px] px-4 py-2.5 text-sm font-medium cursor-pointer ${
+                  active
+                    ? 'text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {item}
+              </button>
+            );
+          })}
+          {indicator.ready && (
+            <span
+              aria-hidden="true"
+              className="tab-indicator absolute bottom-0 left-0 h-0.5 w-px bg-sky-400 pointer-events-none"
+              style={{
+                transform: `translateX(${indicator.left}px) scaleX(${indicator.width})`,
+              }}
+            />
+          )}
+        </nav>
       </header>
 
-      <Countdown expires={expires}/>
-      <nav className="flex items-center gap-1 mb-5 border-b border-surface-border text-sm" aria-label="Wallet views">
-        {(['Wallet','Contacts','History'] as const).map(item=><button key={item}
-          className={'flex-1 py-3 rounded-t-xl '+(page===item?'bg-accent/10 text-accent font-semibold':'')}
-          disabled={isExecuting} aria-pressed={page===item} onClick={()=>{
-            if(page===item)return;
-            abortSpeech(recognitionRef);setIsListening(false);
-            if(!executionResult)handleTextChange(textRef.current);
-            setPage(item);
-          }}>{item}</button>)}
-      </nav>
-      {/* Main Workflow Container */}
-      <div className="space-y-6 preserve-3d" ref={cardsContainerRef}>
-
-        {page!=='Wallet'?<Directory onPick={name=>{handleTextChange('Send 0.01 ETH to '+name);setPage('Wallet')}} signOut={signOut} key={page} page={page} token={accessToken} apiBase={apiBase}
-          onChange={()=>{if(!executionResult)handleTextChange(textRef.current)}}/>:<>
-        {/* Feature 3: Request Panel with Voice Modification & Invalidation */}
-        <section className="glass-card p-6 lg:p-8 animate-card">
-          <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-2">
-              <Mic className="w-5 h-5 text-accent" />
-              <h2 className="text-lg font-semibold">Voice or text</h2>
-            </div>
-            {isStale && (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-warn/10 text-warn border border-warn/20 animate-pulse">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                Modified — Revalidation Required
-              </span>
-            )}
+      <main id="main-content" className="w-full max-w-6xl mx-auto px-4 sm:px-6 py-6 pb-16 flex-1">
+        {page !== 'Wallet' ? (
+          <div className="max-w-4xl mx-auto">
+            <Directory
+              key={page}
+              page={page}
+              token={accessToken}
+              apiBase={apiBase}
+              signOut={signOut}
+              onPick={(name) => {
+                handleTextChange('Send 0.01 ETH to ' + name);
+                setPage('Wallet');
+              }}
+              onChange={() => {
+                setContactsRev((n) => n + 1);
+                if (!executionResult) handleTextChange(textRef.current);
+              }}
+            />
           </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-8 space-y-5">
+              <section aria-labelledby="composer-heading" className="ui-card p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 id="composer-heading" className="text-lg font-semibold text-text-primary">
+                      Command studio
+                    </h2>
+                    <p className="text-xs text-text-secondary mt-0.5">
+                      Speak one sentence or type a transfer request. Every send goes through simulation and password confirmation.
+                    </p>
+                  </div>
 
-          <button className="text-sm text-accent mb-4" disabled={isExecuting} onClick={()=>{
-            void fetch(apiBase+'/api/logout',{method:'POST',headers,redirect:'error'}).catch(()=>{});
-            signOut();
-          }}>Sign out</button>
-          <div className="flex flex-wrap gap-3 mb-3 text-sm text-accent">
-            {['Check my balance','Send 0.01 ETH to Rahul','Pay 1 USDC to Alice'].map(text=><button key={text} disabled={isProcessing||isExecuting||isListening} onClick={()=>handleTextChange(text)}>{text}</button>)}
-          </div>
-          <div className="relative">
-            <div className="flex flex-col sm:flex-row gap-3">
-              <div className="relative flex-1">
-                <input
-                  ref={inputRef}
-                  maxLength={500}
-                  type="text"
-                  className="input-field pl-12 h-14 text-base sm:text-lg font-medium shadow-inner"
-                  value={requestText}
-                  onChange={(e) => handleTextChange(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleSimulate()}
-                  placeholder="e.g. Send 0.05 ETH to Rahul, Send 25 USDC to Alice, or Check my balance"
-                  disabled={isProcessing || isExecuting}
-                />
-                <button
-                  type="button"
-                  onClick={toggleListening}
-                  className={`absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-accent ${
-                    isListening
-                      ? 'text-danger bg-danger/10 animate-pulse'
-                      : 'text-text-secondary hover:bg-surface-border cursor-pointer'
-                  }`}
-                  title="Speak one sentence. Your request will be analyzed automatically."
-                  aria-label={isListening ? "Stop listening" : "Start dictating"}
-                  disabled={isProcessing || isExecuting}
-                >
-                  <Mic className={`w-5 h-5 ${isListening ? 'opacity-100' : 'opacity-70'}`} />
-                </button>
-              </div>
-              <button
-                className="btn-primary flex items-center justify-center gap-2 h-14 px-8 text-base font-semibold"
-                onClick={()=>void handleSimulate()}
-                disabled={isProcessing || isExecuting || !requestText.trim()}
-              >
-                {isProcessing ? (
-                  <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
-                ) : (
-                  <>
-                    <Send className="w-5 h-5" />
-                      <span>{isStale ? "Re-validate" : "Analyze"}</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Stale Invalidation Notice */}
-          {isStale && (
-            <div className="mt-3 p-3 rounded-xl bg-accent/5 border border-accent/20 flex items-center justify-between text-xs sm:text-sm text-text-secondary">
-              <span className="flex items-center gap-2">
-                <Info className="w-4 h-4 text-accent shrink-0" />
-                Review the revised request before continuing.
-              </span>
-              <button
-                onClick={()=>void handleSimulate()}
-                disabled={isProcessing || isExecuting || !requestText.trim()}
-                className="font-semibold text-accent hover:underline ml-2 shrink-0 cursor-pointer"
-              >
-                Re-validate Now
-              </button>
-            </div>
-          )}
-
-          {errorMsg && (
-            <div className="mt-4 p-4 rounded-xl bg-danger/10 border border-danger/20 flex items-start gap-3">
-              <XCircle className="w-5 h-5 text-danger shrink-0 mt-0.5" />
-              <p className="text-danger text-sm font-medium">{errorMsg}</p>
-            </div>
-          )}
-        </section>
-
-        <Plan intent={intent} preview={preview} comparison={comparison} lastAnalyzedText={lastAnalyzedText}
-          requestText={requestText} isStale={isStale} focusInputForModification={focusInputForModification}/>
-
-        {/* Feature 1 (Part B): Wallet Balance Plan (Read-Only; No Execution) */}
-        {walletBalance && !isStale && (
-          <section className="glass-card p-6 lg:p-8 animate-card border-accent/30 relative overflow-hidden">
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <Wallet className="w-6 h-6 text-accent" />
-                <div>
-                  <h2 className="text-xl font-bold tracking-tight">Wallet Balance (Sepolia)</h2>
-                  <p className="text-xs text-text-secondary">Read-only balance query. No transaction or approval token is generated.</p>
-                </div>
-              </div>
-              <span className="px-3 py-1 rounded-full text-xs font-bold bg-accent/10 border border-accent/20 text-accent">
-                Read-Only
-              </span>
-            </div>
-
-            <div className="glass-panel p-5 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 mb-4">
-              <div className="flex justify-between items-center py-2 border-b border-surface-border/50">
-                <span className="text-sm text-text-secondary">Network</span>
-                <span className="font-mono text-sm font-medium uppercase">{walletBalance.network} Testnet</span>
-              </div>
-              <div className="flex justify-between items-center py-2 border-b border-surface-border/50">
-                <span className="text-sm text-text-secondary">Available Balance</span>
-                <span className="font-mono text-lg font-bold text-accent">
-                  {walletBalance.balanceEth} ETH / {walletBalance.balanceUsdc} USDC
-                </span>
-              </div>
-              <div className="md:col-span-2 flex flex-col md:flex-row md:justify-between md:items-center py-2 gap-2">
-                <span className="text-sm text-text-secondary shrink-0">Account Address</span>
-                <span className="font-mono text-sm text-text-primary bg-surface/50 border border-surface-border px-3 py-1.5 rounded-lg break-all">
-                  {walletBalance.walletAddress}
-                </span>
-              </div>
-            </div>
-
-            <div className="p-3 rounded-xl bg-accent/5 border border-accent/20 text-center text-xs text-text-secondary">
-              Remaining today (UTC) {walletBalance.remaining.ETH} ETH / {walletBalance.remaining.USDC} USDC
-            </div>
-          </section>
-        )}
-
-        {/* Security Firewall Verdict Panel */}
-        {risk && !isStale && (
-          <section className="glass-card p-6 animate-card">
-            <div className="flex items-center gap-2 mb-4">
-              <Shield className="w-5 h-5 text-accent" />
-              <h2 className="text-lg font-semibold">Security Firewall Verdict</h2>
-            </div>
-
-            <div className={`rounded-xl border p-5 flex flex-col sm:flex-row gap-5 items-start sm:items-center shadow-inner ${
-              risk.verdict === 'PASS' ? 'verdict-pass' :
-              risk.verdict === 'WARN' ? 'verdict-warn' : 'verdict-block'
-            }`}>
-              <div className="shrink-0">
-                {getVerdictIcon(risk.verdict)}
-              </div>
-
-              <div className="flex-1">
-                <div className="flex items-center gap-2 mb-1">
-                  <h3 className="text-xl font-bold tracking-tight">{risk.verdict}</h3>
-                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-surface/40">
-                    {risk.verdict === 'PASS' ? 'Safe to Authorize' : risk.verdict === 'WARN' ? 'Execution Blocked: Warning' : 'Execution Blocked: Policy Violation'}
-                  </span>
-                </div>
-                <div className="text-sm opacity-90 font-medium">
-                  {risk.verdict === 'PASS'
-                    ? 'All security constraints and balance bounds satisfied.'
-                    : 'The deterministic firewall flagged this transaction:'}
-                </div>
-
-                {risk.reasons.length > 0 && (
-                  <ul className="mt-3 space-y-1.5">
-                    {risk.reasons.map((reason, idx) => (
-                      <li key={idx} className="flex items-start gap-2 text-sm">
-                        <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-current shrink-0 opacity-70"></span>
-                        <span className="opacity-90">{reason}</span>
+                  <ol aria-label="Transfer workflow steps" className="flex items-center gap-1.5 text-xs">
+                    {[
+                      { num: 1, label: 'Command' },
+                      { num: 2, label: 'Review' },
+                      { num: 3, label: 'Receipt' },
+                    ].map((s) => (
+                      <li
+                        key={s.num}
+                        className={`px-2 py-1 rounded font-medium ${
+                          step === s.num
+                            ? 'bg-accent text-white dark:text-slate-950'
+                            : step > s.num
+                              ? 'verdict-pass border'
+                              : 'bg-surface-muted text-text-secondary border border-surface-border'
+                        }`}
+                      >
+                        {s.num}. {s.label}
                       </li>
                     ))}
-                  </ul>
+                  </ol>
+                </div>
+
+                <div>
+                  <label htmlFor="command-input" className="sr-only">
+                    Wallet command
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      id="command-input"
+                      ref={inputRef}
+                      maxLength={500}
+                      type="text"
+                      className="input-field flex-1 min-h-[48px]"
+                      value={requestText}
+                      onChange={(e) => handleTextChange(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && void handleSimulate()}
+                      placeholder={`e.g. Check my balance or Send 0.05 ETH to ${firstRecipient}`}
+                      disabled={isProcessing || isExecuting}
+                    />
+
+                    <div className="flex gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={toggleListening}
+                        className={`pressable min-h-[48px] px-4 rounded-lg font-medium text-sm border inline-flex items-center justify-center gap-2 cursor-pointer ${
+                          isListening
+                            ? 'bg-danger text-white dark:text-slate-950 border-danger'
+                            : 'bg-surface border-surface-border text-text-primary hover:bg-surface-muted'
+                        }`}
+                        title="Speak one sentence. Your request will be analyzed automatically."
+                        aria-label={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
+                        aria-pressed={isListening}
+                        disabled={isProcessing || isExecuting}
+                      >
+                        <IconSwap
+                          active={isListening}
+                          activeIcon={<MicOff className="w-4 h-4" />}
+                          inactiveIcon={<Mic className="w-4 h-4" />}
+                        />
+                        <span>{isListening ? 'Stop' : 'Speak'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn-primary min-h-[48px] px-5"
+                        onClick={() => void handleSimulate()}
+                        disabled={isProcessing || isExecuting || !requestText.trim()}
+                      >
+                        <Send className="w-4 h-4" aria-hidden="true" />
+                        <span>{isProcessing ? 'Analyzing…' : isStale ? 'Re-analyze' : 'Analyze'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {isListening && (
+                  <p role="status" className="anim-panel flex items-center gap-2.5 text-xs font-medium text-accent bg-accent/10 border border-accent/25 rounded-lg px-3 py-2">
+                    <span className="inline-flex items-end gap-0.5 h-3.5" aria-hidden="true">
+                      <span className="anim-voice-bar w-0.5 h-full bg-accent rounded-full" />
+                      <span className="anim-voice-bar w-0.5 h-full bg-accent rounded-full" style={{ animationDelay: '160ms' }} />
+                      <span className="anim-voice-bar w-0.5 h-full bg-accent rounded-full" style={{ animationDelay: '320ms' }} />
+                    </span>
+                    <span>Listening — speak one sentence in English (auto-analyzes when finished).</span>
+                  </p>
                 )}
-              </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-text-secondary">Quick fill:</span>
+                  {samplePrompts.map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      disabled={isProcessing || isExecuting || isListening}
+                      onClick={() => {
+                        handleTextChange(sample);
+                        inputRef.current?.focus();
+                      }}
+                      className="btn-secondary min-h-[36px] px-3 py-1 text-xs"
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
+
+                {isStale && (
+                  <div className="ui-panel px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+                    <span className="inline-flex items-center gap-2 text-text-secondary">
+                      <Info className="w-4 h-4 text-accent shrink-0" aria-hidden="true" />
+                      <RefreshCw className="w-3.5 h-3.5 text-warn shrink-0" aria-hidden="true" />
+                      Command edited. Re-analyze to generate a fresh preview.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleSimulate()}
+                      disabled={isProcessing || isExecuting || !requestText.trim()}
+                      className="text-accent font-semibold hover:underline cursor-pointer"
+                    >
+                      Re-analyze now
+                    </button>
+                  </div>
+                )}
+
+                {errorMsg && (
+                  <div role="alert" className="p-3.5 rounded-lg verdict-block border flex items-start gap-2.5 text-sm">
+                    <XCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <p className="font-medium">{errorMsg}</p>
+                  </div>
+                )}
+              </section>
+
+              <Plan
+                intent={intent}
+                preview={preview}
+                comparison={comparison}
+                lastAnalyzedText={lastAnalyzedText}
+                requestText={requestText}
+                isStale={isStale}
+                focusInputForModification={focusInputForModification}
+              />
+
+              {walletBalance && !isStale && <BalanceCard walletBalance={walletBalance} />}
+
+              <AuthorizationCard
+                risk={risk}
+                isStale={isStale}
+                canConfirm={canConfirm}
+                hasExecutionResult={Boolean(executionResult)}
+                intent={intent}
+                preview={preview}
+                approvalToken={approvalToken}
+                passwordRef={passwordRef}
+                isExecuting={isExecuting}
+                onExecute={() => void handleExecute()}
+                onModify={focusInputForModification}
+              />
+
+              {executionResult && <Result result={executionResult} />}
             </div>
-          </section>
-        )}
 
-        {/* Transaction Authorization Panel */}
-        {canConfirm && !executionResult && intent && preview && (
-          <section className="glass-card p-6 border-accent/40 animate-card shadow-[0_0_30px_rgba(59,130,246,0.15)] relative overflow-hidden">
-            <div className="absolute top-0 left-0 w-full h-1.5 bg-gradient-to-r from-success via-accent to-success"></div>
-
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
-              <div>
-                <h2 className="text-lg font-bold">Transaction Authorization</h2>
-                <p className="text-sm text-text-secondary">
-                  Check the destination before signing on Sepolia.
-                  <strong className="block mt-2 font-mono break-all">{preview.recipient}</strong>
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={focusInputForModification}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-accent transition-colors self-start sm:self-auto cursor-pointer"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>Need to change anything?</span>
-              </button>
+            <div className="lg:col-span-4">
+              <WalletSidebar
+                walletBalance={walletBalance}
+                contacts={contacts}
+                isProcessing={isProcessing}
+                isExecuting={isExecuting}
+                onCheckBalance={() => {
+                  handleTextChange('Check my balance');
+                  void handleSimulate('Check my balance');
+                }}
+                onPickContact={(name) => {
+                  handleTextChange(`Send 0.01 ETH to ${name}`);
+                  inputRef.current?.focus();
+                }}
+                onOpenContacts={() => setPage('Contacts')}
+              />
             </div>
-
-              <label>Operator password<input key={approvalToken} ref={passwordRef} type="password" autoComplete="off" maxLength={256} className="input-field my-3" /></label>
-              <button
-              className="w-full bg-success hover:bg-success/90 text-white shadow-lg shadow-success/30 hover:shadow-success/40 py-4 rounded-xl font-bold text-lg transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 disabled:pointer-events-none flex items-center justify-center gap-3 cursor-pointer"
-              onClick={handleExecute}
-              disabled={isExecuting}
-            >
-              {isExecuting ? (
-                <>
-                  <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
-                  <span>Signing & Broadcasting on Sepolia...</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="w-6 h-6" />
-                  <span>
-                    Confirm & Send {intent?.action === 'send_usdc' ? (preview.amount || preview.amountEth) : preview.amountEth} {intent?.action === 'send_usdc' ? 'USDC' : 'ETH'}
-                  </span>
-                </>
-              )}
-            </button>
-          </section>
+          </div>
         )}
-
-        {executionResult && <Result result={executionResult}/>}
-        </>}
-      </div>
+      </main>
     </div>
   );
 }

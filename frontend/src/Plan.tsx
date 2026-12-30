@@ -1,232 +1,240 @@
-import { Mic, Shield, Info, CheckCircle2, AlertTriangle, XCircle, Edit3, Lock, Activity, AlertCircle, FileText } from 'lucide-react';
-import type { Intent, TransactionPreview, ComparisonResult } from './intent-comparison';
+import { AlertCircle, CheckCircle2, Edit3, FileText, ShieldAlert } from 'lucide-react';
+import { CopyButton } from './CopyButton';
+import type { ComparisonResult, Intent, TransactionPreview } from './intent-comparison';
 
-export function Plan({intent,preview,comparison,lastAnalyzedText,requestText,isStale,focusInputForModification}:{
-  intent:Intent|null;preview:TransactionPreview|null;comparison:ComparisonResult;
-  lastAnalyzedText:string;requestText:string;isStale:boolean;focusInputForModification:()=>void
-}){
-  return <>
-        {/* Feature 2: “What you said vs. what executes” Panel */}
-        {intent && !isStale && (
-          <section className="glass-card p-6 animate-card border-accent/20">
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <Info className="w-5 h-5 text-accent" />
-                <h2 className="text-lg font-semibold">What You Said vs. What Executes</h2>
-              </div>
-              <div className="flex items-center gap-2">
-                {comparison.hasMismatch ? (
-                  <span className="px-3 py-1 rounded-full text-xs font-bold bg-warn/10 border border-warn/30 text-warn flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    Discrepancy Detected
-                  </span>
-                ) : (
-                  <span className="px-3 py-1 rounded-full text-xs font-bold bg-success/10 border border-success/30 text-success flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Request matches
-                  </span>
-                )}
+export function Plan({
+  intent,
+  preview,
+  comparison,
+  lastAnalyzedText,
+  requestText,
+  isStale,
+  focusInputForModification,
+}: {
+  intent: Intent | null;
+  preview: TransactionPreview | null;
+  comparison: ComparisonResult;
+  lastAnalyzedText: string;
+  requestText: string;
+  isStale: boolean;
+  focusInputForModification: () => void;
+}) {
+  if (!intent || isStale) return null;
+
+  const asset = preview?.asset || (intent.action === 'send_usdc' ? 'USDC' : 'ETH');
+  const amount = preview?.amount || preview?.amountEth || intent.amount || '';
+  const spokenText = lastAnalyzedText || requestText;
+
+  return (
+    <div className="space-y-4">
+      <section aria-labelledby="comparison-heading" className="ui-card anim-panel p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 id="comparison-heading" className="text-lg font-semibold text-text-primary">
+              Request review
+            </h2>
+            <p className="text-xs text-text-secondary">
+              Compare your phrase against what the server parsed ({(intent.confidence * 100).toFixed(0)}% confidence).
+            </p>
+          </div>
+
+          {comparison.hasMismatch ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold verdict-warn border">
+              <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+              Needs review
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold verdict-pass border">
+              <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Request matches
+            </span>
+          )}
+        </div>
+
+        <div className="ui-panel px-4 py-3 text-sm">
+          <span className="text-xs text-text-secondary block mb-1">Your request</span>
+          <p className="font-mono text-text-primary break-words">&ldquo;{spokenText}&rdquo;</p>
+        </div>
+
+        {comparison.discrepancies.length > 0 && (
+          <div role="alert" className="p-3.5 rounded-lg verdict-warn border text-sm space-y-1">
+            <p className="font-semibold flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+              Review these differences before continuing
+            </p>
+            <ul className="list-disc list-inside text-xs space-y-0.5">
+              {comparison.discrepancies.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs sm:text-sm border-collapse">
+            <thead>
+              <tr className="border-b border-surface-border text-text-secondary">
+                <th className="py-2 pr-3 font-medium">Field</th>
+                <th className="py-2 pr-3 font-medium">You said</th>
+                <th className="py-2 font-medium">Interpreted</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-surface-border">
+              {comparison.comparisons.map((row) => (
+                <tr key={row.field}>
+                  <td className="py-2.5 pr-3 font-medium text-text-secondary whitespace-nowrap">
+                    {row.field}
+                  </td>
+                  <td className="py-2.5 pr-3 font-mono text-text-primary break-words">
+                    {row.voiceValue}
+                  </td>
+                  <td
+                    className={`py-2.5 font-mono font-semibold break-words ${
+                      row.isMatch ? 'text-success' : 'text-warn'
+                    }`}
+                  >
+                    {row.executedValue}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <p className="text-xs text-text-secondary">
+          Verify the amount, asset, and full address below. A matching transcript alone does not make a transfer safe.
+        </p>
+      </section>
+
+      {intent.action !== 'balance' && preview && (
+        <section
+          aria-labelledby="plan-heading"
+          className="ui-card anim-panel p-5 sm:p-6 space-y-5"
+          style={{ animationDelay: '60ms' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FileText className="w-5 h-5 text-accent" aria-hidden="true" />
+              <div>
+                <h2 id="plan-heading" className="text-lg font-semibold text-text-primary">
+                  Execution plan
+                </h2>
+                <p className="text-xs text-text-secondary">
+                  Confirmed transaction parameters and estimated Sepolia gas costs.
+                </p>
               </div>
             </div>
 
-            {/* Mismatch warnings banner */}
-            {comparison.discrepancies.length > 0 && (
-              <div className="mb-4 p-4 rounded-xl bg-warn/10 border border-warn/30 text-warn text-sm">
-                <div className="font-semibold flex items-center gap-2 mb-1">
-                  <AlertCircle className="w-4 h-4" />
-                  Review these differences
-                </div>
-                <ul className="list-disc list-inside space-y-1 text-xs sm:text-sm pl-2">
-                  {comparison.discrepancies.map((d, i) => (
-                    <li key={i}>{d}</li>
-                  ))}
-                </ul>
+            <button
+              type="button"
+              onClick={focusInputForModification}
+              className="btn-secondary min-h-[38px] px-3 py-1.5 text-xs"
+            >
+              <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
+              Modify request
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+            <div className="ui-panel p-3.5">
+              <p className="text-xs text-text-secondary">Amount &amp; asset</p>
+              <p className="text-lg font-bold tabular-nums text-text-primary mt-0.5">
+                {amount} {asset}
+              </p>
+            </div>
+            <div className="ui-panel p-3.5">
+              <p className="text-xs text-text-secondary">Recipient contact</p>
+              <p className="text-lg font-bold text-text-primary mt-0.5">{intent.recipient}</p>
+            </div>
+          </div>
+
+          <dl className="divide-y divide-surface-border text-sm border border-surface-border rounded-lg px-4">
+            <div className="py-3 flex flex-wrap items-center justify-between gap-2">
+              <dt className="text-text-secondary">Resolved recipient address</dt>
+              <dd className="flex items-center gap-2 min-w-0">
+                <span className="font-mono text-xs sm:text-sm text-text-primary break-all">
+                  {preview.recipient}
+                </span>
+                <CopyButton value={preview.recipient} label="recipient address" />
+              </dd>
+            </div>
+
+            {preview.sender && (
+              <div className="py-3 flex flex-wrap items-center justify-between gap-2">
+                <dt className="text-text-secondary">Sender account</dt>
+                <dd className="font-mono text-xs sm:text-sm text-text-primary break-all">
+                  {preview.sender}
+                </dd>
               </div>
             )}
 
-            {/* Side-by-Side Comparison Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Left Column: What You Said */}
-              <div className="glass-panel p-4 border-l-4 border-l-accent/70">
-                <div className="text-xs text-text-secondary font-semibold uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                  <Mic className="w-3.5 h-3.5 text-accent" />
-                  Your request
-                </div>
-                <blockquote className="font-mono text-sm sm:text-base text-text-primary bg-surface/60 border border-surface-border p-3 rounded-lg mb-3 italic break-words">
-                  &ldquo;{lastAnalyzedText || requestText}&rdquo;
-                </blockquote>
-                <div className="space-y-2 text-xs">
-                  {comparison.comparisons.map((c, idx) => (
-                    <div key={idx} className="flex justify-between items-center py-1 border-b border-surface-border/40">
-                      <span className="text-text-secondary font-medium">{c.field}</span>
-                      <span className="font-mono font-semibold text-text-primary truncate max-w-[180px]">{c.voiceValue}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Right Column: What Executes */}
-              <div className="glass-panel p-4 border-l-4 border-l-success">
-                <div className="text-xs text-text-secondary font-semibold uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                  <Shield className="w-3.5 h-3.5 text-success" />
-                  Interpreted request
-                </div>
-                <div className="font-mono text-sm sm:text-base text-text-primary bg-surface/60 border border-surface-border p-3 rounded-lg mb-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-accent">{intent.action.toUpperCase()}</span>
-                    <span className="text-xs text-text-secondary">{(intent.confidence * 100).toFixed(0)}% confidence</span>
-                  </div>
-                </div>
-                <div className="space-y-2 text-xs">
-                  {comparison.comparisons.map((c, idx) => (
-                    <div key={idx} className="flex justify-between items-center py-1 border-b border-surface-border/40">
-                      <span className="text-text-secondary font-medium">{c.field}</span>
-                      <span className={`font-mono font-semibold truncate max-w-[180px] ${c.isMatch ? 'text-success' : 'text-warn'}`}>
-                        {c.executedValue}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+            <div className="py-3 flex flex-wrap items-center justify-between gap-2">
+              <dt className="text-text-secondary">Network</dt>
+              <dd className="font-mono text-text-primary">{preview.network} (Chain ID 11155111)</dd>
             </div>
 
-            <div className="mt-3 text-center text-xs text-text-secondary italic">
-              Check the amount, asset and full address before confirming. A matching transcript alone cannot establish that a transfer is safe.
-            </div>
-          </section>
-        )}
-
-        {/* Feature 1: Plan Card (for Send Intent) */}
-        {intent && intent.action !== 'balance' && preview && !isStale && (
-          <section className="glass-card p-6 lg:p-8 animate-card relative overflow-hidden border-accent/30 shadow-xl">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-6">
-              <div className="flex items-center gap-2">
-                <FileText className="w-6 h-6 text-accent" />
-                <div>
-                  <h2 className="text-xl font-bold tracking-tight">Execution Plan</h2>
-                  <p className="text-xs text-text-secondary">Comprehensive review of verified facts and estimated runtime costs</p>
-                </div>
+            {preview.contractAddress && (
+              <div className="py-3 flex flex-wrap items-center justify-between gap-2">
+                <dt className="text-text-secondary">USDC contract</dt>
+                <dd className="font-mono text-xs sm:text-sm text-text-primary break-all">
+                  {preview.contractAddress}
+                </dd>
               </div>
+            )}
 
-              {/* Quick Voice Modification Trigger */}
-              <button
-                type="button"
-                onClick={focusInputForModification}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-surface border border-surface-border hover:border-accent hover:text-accent transition-colors self-start sm:self-auto cursor-pointer"
-                title="Edit or revise this request"
+            <div className="py-3 flex flex-wrap items-center justify-between gap-2">
+              <dt className="text-text-secondary">Gas limit (10% buffer)</dt>
+              <dd className="font-mono tabular-nums text-text-primary">
+                {preview.gasLimit ?? preview.estimatedGas} units
+              </dd>
+            </div>
+
+            <div className="py-3 flex flex-wrap items-center justify-between gap-2">
+              <dt className="text-text-secondary">Maximum ETH debit (incl. gas)</dt>
+              <dd className="font-mono font-semibold tabular-nums text-text-primary">
+                {preview.totalCostEth} ETH
+              </dd>
+            </div>
+
+            <div className="py-3 flex flex-wrap items-center justify-between gap-2">
+              <dt className="text-text-secondary">EVM simulation</dt>
+              <dd
+                className={`font-semibold inline-flex items-center gap-1.5 ${
+                  preview.simulationStatus === 'success' ? 'text-success' : 'text-danger'
+                }`}
               >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>Modify Plan</span>
-              </button>
-            </div>
-
-            {/* Section A: Confirmed Facts */}
-            <div className="mb-6">
-              <div className="flex items-center gap-2 mb-3">
-                <Lock className="w-4 h-4 text-success" />
-                <h3 className="text-sm font-bold uppercase tracking-wider text-success">Confirmed Execution Facts</h3>
-                <span className="text-xs text-text-secondary">(Immutable on-chain parameters)</span>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 glass-panel p-4">
-                <div className="flex justify-between items-center py-1.5 border-b border-surface-border/40">
-                  <span className="text-xs text-text-secondary">Action</span>
-                  <span className="font-mono text-sm font-bold text-text-primary uppercase">{intent.action}</span>
-                </div>
-                <div className="flex justify-between items-center py-1.5 border-b border-surface-border/40">
-                  <span className="text-xs text-text-secondary">Asset</span>
-                  <span className="font-mono text-sm font-bold text-accent">{preview.asset || (intent.action === 'send_usdc' ? 'USDC' : 'ETH')}</span>
-                </div>
-                <div className="flex justify-between items-center py-1.5 border-b border-surface-border/40">
-                  <span className="text-xs text-text-secondary">Transfer Amount</span>
-                  <span className="font-mono text-base font-bold text-text-primary">
-                    {preview.amount || preview.amountEth} {preview.asset || (intent.action === 'send_usdc' ? 'USDC' : 'ETH')}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center py-1.5 border-b border-surface-border/40">
-                  <span className="text-xs text-text-secondary">Network</span>
-                  <span className="font-mono text-sm font-medium text-text-primary">{preview.network} (Chain ID: 11155111)</span>
-                </div>
-                <div className="flex justify-between items-center py-1.5 border-b border-surface-border/40">
-                  <span className="text-xs text-text-secondary">Resolved Contact</span>
-                  <span className="font-mono text-sm font-bold text-text-primary">{intent.recipient}</span>
-                </div>
-                <div className="flex justify-between items-center py-1.5 border-b border-surface-border/40">
-                  <span className="text-xs text-text-secondary">Sender Account</span>
-                  <span className="font-mono text-xs text-text-secondary truncate max-w-[200px]" title={preview.sender}>
-                    {preview.sender || 'Sender account'}
-                  </span>
-                </div>
-
-                <div className="md:col-span-2 flex flex-col sm:flex-row sm:items-center justify-between py-1.5 gap-1">
-                  <span className="text-xs text-text-secondary shrink-0">Recipient Address (Resolved)</span>
-                  <span className="font-mono text-xs font-semibold text-accent bg-accent/10 px-2.5 py-1 rounded-md break-all">
-                    {preview.recipient}
-                  </span>
-                </div>
-
-                {preview.contractAddress && (
-                  <div className="md:col-span-2 flex flex-col sm:flex-row sm:items-center justify-between py-1.5 gap-1 border-t border-surface-border/40 pt-2">
-                    <span className="text-xs text-text-secondary shrink-0">USDC Contract Address</span>
-                    <span className="font-mono text-xs text-text-secondary bg-surface/50 border border-surface-border px-2.5 py-1 rounded-md break-all">
-                      {preview.contractAddress}
-                    </span>
-                  </div>
+                {preview.simulationStatus === 'success' ? (
+                  <>
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                    Passed
+                  </>
+                ) : (
+                  <>
+                    <ShieldAlert className="w-4 h-4" aria-hidden="true" />
+                    {preview.failureReason || 'Simulation reverted'}
+                  </>
                 )}
-              </div>
+              </dd>
             </div>
+          </dl>
 
-            {/* Section B: Estimated Runtime Parameters */}
-            <div>
-              <div className="flex items-center gap-2 mb-3">
-                <Activity className="w-4 h-4 text-accent" />
-                <h3 className="text-sm font-bold uppercase tracking-wider text-accent">Estimated Runtime Parameters</h3>
-                <span className="text-xs text-text-secondary">(Dynamic network estimates; subject to live block conditions)</span>
+          <details className="ui-panel px-4 py-3 text-xs sm:text-sm">
+            <summary className="cursor-pointer font-medium text-text-primary">
+              Advanced · gas price cap and raw estimate
+            </summary>
+            <dl className="mt-3 space-y-1.5 text-xs">
+              <div className="flex flex-wrap justify-between gap-2">
+                <dt className="text-text-secondary">Raw gas estimate</dt>
+                <dd className="font-mono tabular-nums">{preview.estimatedGas} units</dd>
               </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 glass-panel p-4">
-                <div className="p-3 rounded-lg bg-surface/40 border border-surface-border">
-                  <div className="text-xs text-text-secondary font-medium mb-1">Gas limit (10% buffer)</div>
-                  <div className="font-mono text-base font-bold text-text-primary">
-                    {preview.gasLimit ?? preview.estimatedGas} <span className="text-xs font-sans text-text-secondary font-normal">units</span>
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-lg bg-surface/40 border border-surface-border">
-                  <div className="text-xs text-text-secondary font-medium mb-1">Maximum fee per gas</div>
-                  <div className="font-mono text-base font-bold text-text-primary">
-                    <details><summary className="cursor-pointer text-sm">Advanced</summary>{preview.maxFeePerGas || 'unknown'} wei</details>
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-lg bg-surface/40 border border-surface-border">
-                  <div className="text-xs text-text-secondary font-medium mb-1">Maximum ETH debit including gas</div>
-                  <div className="font-mono text-base font-bold text-accent">
-                    {preview.totalCostEth} <span className="text-xs font-sans text-text-secondary font-normal">ETH</span>
-                  </div>
-                </div>
-
-                <div className="md:col-span-3 p-3 rounded-lg bg-surface/40 border border-surface-border flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-text-secondary font-medium">EVM Simulation Status:</span>
-                    <span className={`font-mono text-sm font-bold ${preview.simulationStatus === 'success' ? 'text-success' : 'text-danger'}`}>
-                      {preview.simulationStatus.toUpperCase()}
-                    </span>
-                  </div>
-                  {preview.simulationStatus === 'success' ? (
-                    <span className="text-xs text-success flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Revert simulation passed cleanly
-                    </span>
-                  ) : (
-                    <span className="text-xs text-danger flex items-center gap-1">
-                      <XCircle className="w-3.5 h-3.5" /> {preview.failureReason || 'Simulation reverted'}
-                    </span>
-                  )}
-                </div>
+              <div className="flex flex-wrap justify-between gap-2">
+                <dt className="text-text-secondary">Max fee per gas</dt>
+                <dd className="font-mono tabular-nums">{preview.maxFeePerGas || 'unknown'} wei</dd>
               </div>
-            </div>
-          </section>
-        )}
-
-  </>
+            </dl>
+          </details>
+        </section>
+      )}
+    </div>
+  );
 }
